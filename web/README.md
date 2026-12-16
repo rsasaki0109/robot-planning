@@ -4,10 +4,20 @@ Browser playground for the planners in this crate, compiled to WebAssembly
 (no wasm-bindgen, no JavaScript build step): `src/lib.rs` exposes plain
 `extern "C"` functions, `www/index.html` draws on a canvas.
 
-Modes: grid and sampling planners (Dijkstra, A*, weighted A*, RRT, RRT*,
-RRT-Connect, PRM) on an editable map, Hybrid A* car parking with draggable
-poses, DWA among walking people, and a crowd of robots using reciprocal
-velocity obstacles.
+Six tasks, each with a choice of method and environment (deep links:
+`#task/environment/method`, e.g. `#path/maze/4`):
+
+| Task | Methods | Environments |
+|---|---|---|
+| Path planning | Dijkstra, A*, weighted A*, greedy best-first, Theta*, RRT, RRT*, RRT-Connect, PRM | warehouse, maze, forest, narrow passage, bug trap, office, empty |
+| Car parking | Hybrid A* forward / with reversing, Dubins curve, Reeds-Shepp curve | parallel parking, parking lot, garage, U-turn, narrow turns, open field |
+| DWA + people | DWA straight to the goal, A* global + DWA local | plaza, corridor, office, bug trap |
+| Multi-robot | RVO (decentralised), prioritized space-time A* (centralised) | open floor, pillar, doorway, warehouse, pillar grid |
+| Cleaning & patrol | boustrophedon coverage, patrol by nearest neighbour + 2-opt, patrol in click order | living room, office, warehouse, empty room |
+| Robot arm | RRT, RRT*, RRT-Connect, PRM in joint space (2-4 links) | pillar, shelf and box, clutter, low bar |
+
+Every map is editable (draw boxes and discs, erase), and "Compare all" runs
+every method of a task on the same map.
 
 ```bash
 cd web

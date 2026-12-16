@@ -4,7 +4,7 @@
 //!
 //! | Robot / task | Module | Algorithms |
 //! |---|---|---|
-//! | Holonomic / differential drive on a map | [`grid`] | Dijkstra, A*, weighted A* |
+//! | Holonomic / differential drive on a map | [`grid`] | Dijkstra, A*, weighted A*, Theta* |
 //! | Any configuration space | [`sampling`] | RRT, RRT*, RRT-Connect, PRM, shortcut smoothing |
 //! | Car-like (minimum turning radius) | [`dubins`], [`hybrid_astar`] | Dubins curves, Hybrid A* |
 //! | Planar serial arm | [`arm`] | FK, analytic/numeric IK, joint-space collision checking |
