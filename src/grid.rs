@@ -1,4 +1,4 @@
-//! Occupancy grids and graph search (Dijkstra, A*, weighted A*).
+//! Occupancy grids and graph search (Dijkstra, A*, weighted A*, Theta*).
 //!
 //! Fits holonomic and differential-drive robots that can turn in place: the
 //! robot footprint is handled by inflating obstacles by its radius.
@@ -198,6 +198,132 @@ pub fn astar(grid: &OccupancyGrid, start: Vec2, goal: Vec2) -> Option<GridPath> 
     search(grid, start, goal, 1.0)
 }
 
+/// Whether the straight segment between two cell centres crosses only free cells
+/// (supercover traversal, so diagonal corner touches count as blocked).
+pub fn cells_visible(grid: &OccupancyGrid, a: (usize, usize), b: (usize, usize)) -> bool {
+    // Amanatides-Woo traversal between the two cell centres (in cell units)
+    let (mut x, mut y) = (a.0 as isize, a.1 as isize);
+    let (x1, y1) = (b.0 as isize, b.1 as isize);
+    let (dx, dy) = ((x1 - x) as f64, (y1 - y) as f64);
+    let (sx, sy) = ((x1 - x).signum(), (y1 - y).signum());
+    let inv = |d: f64| if d == 0.0 { f64::INFINITY } else { 1.0 / d.abs() };
+    let (tdx, tdy) = (inv(dx), inv(dy));
+    let (mut tx, mut ty) = (0.5 * tdx, 0.5 * tdy);
+    loop {
+        if grid.is_blocked(x, y) {
+            return false;
+        }
+        if x == x1 && y == y1 {
+            return true;
+        }
+        if (tx - ty).abs() < 1e-12 {
+            // exactly through a corner: both side cells must be free
+            if grid.is_blocked(x + sx, y) || grid.is_blocked(x, y + sy) {
+                return false;
+            }
+            x += sx;
+            y += sy;
+            tx += tdx;
+            ty += tdy;
+        } else if tx < ty {
+            x += sx;
+            tx += tdx;
+        } else {
+            y += sy;
+            ty += tdy;
+        }
+    }
+}
+
+/// Theta*: any-angle A*. A node's parent may be any ancestor in line of sight,
+/// so paths are not restricted to the 8 grid directions and are close to the
+/// true shortest path without a separate smoothing pass.
+pub fn theta_star(grid: &OccupancyGrid, start: Vec2, goal: Vec2) -> Option<GridPath> {
+    let (sx, sy) = grid.cell_of(start)?;
+    let (gx, gy) = grid.cell_of(goal)?;
+    if grid.is_blocked(sx as isize, sy as isize) || grid.is_blocked(gx as isize, gy as isize) {
+        return None;
+    }
+    let w = grid.width;
+    let n = w * grid.height;
+    let xy = |i: usize| (i % w, i / w);
+    let dist = |a: usize, b: usize| {
+        let ((ax, ay), (bx, by)) = (xy(a), xy(b));
+        (ax as f64 - bx as f64).hypot(ay as f64 - by as f64) * grid.resolution_m
+    };
+    let s = sy * w + sx;
+    let goal_idx = gy * w + gx;
+    let mut g = vec![f64::INFINITY; n];
+    let mut parent = vec![usize::MAX; n];
+    let mut closed = vec![false; n];
+    g[s] = 0.0;
+    parent[s] = s;
+    let mut open = BinaryHeap::new();
+    open.push(Node {
+        f: dist(s, goal_idx),
+        idx: s,
+    });
+    let mut expanded = 0;
+    let mut expanded_cells = Vec::new();
+    while let Some(Node { idx, .. }) = open.pop() {
+        if closed[idx] {
+            continue;
+        }
+        closed[idx] = true;
+        expanded += 1;
+        expanded_cells.push(grid.cell_center(idx % w, idx / w));
+        if idx == goal_idx {
+            break;
+        }
+        let (ix, iy) = ((idx % w) as isize, (idx / w) as isize);
+        for (dx, dy) in NEIGHBOURS {
+            let (nx, ny) = (ix + dx, iy + dy);
+            if grid.is_blocked(nx, ny) {
+                continue;
+            }
+            if dx != 0 && dy != 0 && (grid.is_blocked(ix + dx, iy) || grid.is_blocked(ix, iy + dy)) {
+                continue;
+            }
+            let ni = ny as usize * w + nx as usize;
+            if closed[ni] {
+                continue;
+            }
+            // path 2: connect straight to the grandparent when visible
+            let pp = parent[idx];
+            let (from, ng) = if cells_visible(grid, xy(pp), xy(ni)) {
+                (pp, g[pp] + dist(pp, ni))
+            } else {
+                (idx, g[idx] + dist(idx, ni))
+            };
+            if ng < g[ni] {
+                g[ni] = ng;
+                parent[ni] = from;
+                open.push(Node {
+                    f: ng + dist(ni, goal_idx),
+                    idx: ni,
+                });
+            }
+        }
+    }
+    if !g[goal_idx].is_finite() {
+        return None;
+    }
+    let mut cells = vec![goal_idx];
+    while *cells.last().unwrap() != s {
+        cells.push(parent[*cells.last().unwrap()]);
+    }
+    cells.reverse();
+    let mut points: Vec<Vec2> = cells.iter().map(|&i| grid.cell_center(i % w, i / w)).collect();
+    points[0] = start;
+    *points.last_mut().unwrap() = goal;
+    Some(GridPath {
+        points,
+        cost_m: g[goal_idx],
+        expanded,
+        expanded_cells,
+    })
+}
+
 /// Removes intermediate waypoints that have line of sight to each other on the map
 /// (string pulling), keeping `margin_m` clearance.
 pub fn prune_line_of_sight(map: &Map2D, path: &[Vec2], margin_m: f64) -> Vec<Vec2> {
@@ -233,6 +359,24 @@ mod tests {
         assert!((a.cost_m - d.cost_m).abs() < 1e-9);
         assert!(a.expanded < d.expanded);
         assert!(a.points.iter().all(|p| map().is_free(*p, 0.1)));
+    }
+
+    #[test]
+    fn theta_star_is_shorter_and_free() {
+        let m = Map2D::new(Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0))
+            .rect(4.0, 0.0, 5.0, 8.0)
+            .circle(7.0, 5.0, 1.0);
+        let g = OccupancyGrid::from_map(&m, 0.1, 0.2);
+        let (s, e) = (Vec2::new(1.0, 1.0), Vec2::new(9.0, 2.0));
+        let a = astar(&g, s, e).unwrap();
+        let t = theta_star(&g, s, e).unwrap();
+        assert!(t.cost_m < a.cost_m - 0.1, "{} vs {}", t.cost_m, a.cost_m);
+        assert!(t.points.len() < 8);
+        // every leg stays in free cells; allow half a cell of slack for the clearance check
+        assert!(t
+            .points
+            .windows(2)
+            .all(|w| m.segment_free(w[0], w[1], 0.2 - 0.075, 0.02)));
     }
 
     #[test]

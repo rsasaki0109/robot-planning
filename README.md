@@ -11,8 +11,8 @@ different controllers.
 
 ![robo-planning hero](docs/media/hero.gif)
 
-**▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — A*, RRT*, Hybrid A* parking, DWA among people and a robot crowd, compiled to WebAssembly ([web/](web/)).
-ブラウザで障害物を置いたりスタート・ゴールを動かしたりして遊べます。
+**▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — pick a method and an environment for six tasks (path planning, car parking, DWA among people, multi-robot, cleaning & patrol, robot arm), compiled to WebAssembly ([web/](web/)).
+ブラウザで手法と環境を選び、障害物を置いたりスタート・ゴールを動かしたりして比べられます。
 
 ## Gallery by task
 
@@ -39,7 +39,7 @@ cargo run --release --example planner_gallery                           # SVG fi
 
 | Task | Robot | Module | Algorithms |
 |---|---|---|---|
-| Goal reaching | AMR / diff drive / holonomic | `grid` | Dijkstra, A*, weighted A*, line-of-sight pruning |
+| Goal reaching | AMR / diff drive / holonomic | `grid` | Dijkstra, A*, weighted A*, Theta* (any-angle), line-of-sight pruning |
 | Goal reaching in any C-space | point robot, arm joints, ... | `sampling` | RRT, RRT*, RRT-Connect, PRM, shortcut smoothing |
 | Charging / docking | diff drive | `docking` | charger choice by path cost, pre-dock pose, aligned final approach |
 | Cleaning / mowing / inspection | diff drive | `coverage` | boustrophedon coverage, coverage ratio |

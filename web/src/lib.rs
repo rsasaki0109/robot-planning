@@ -1,19 +1,22 @@
 //! WebAssembly bindings for the browser playground in `web/www`.
 //!
 //! Plain `extern "C"` functions with numeric arguments, no wasm-bindgen: the
-//! page edits one shared [`Map2D`], calls a planner or a simulation step, then
-//! reads the result from numbered `f64` output buffers (`buf_ptr` / `buf_len`).
+//! page edits one shared [`Map2D`], writes list inputs into the input buffer
+//! (`input`), calls a planner or a simulation step, then reads the result from
+//! numbered `f64` output buffers (`buf_ptr` / `buf_len`).
 
+use robo_planning::arm::{ArmSpace, PlanarArm};
 use robo_planning::dwa::{self, DwaConfig, MovingDisc};
+use robo_planning::geometry::path_length;
 use robo_planning::grid::{self, OccupancyGrid};
 use robo_planning::hybrid_astar::{self, HybridAStarConfig};
-use robo_planning::multi_robot::{Agent, RvoConfig, RvoSim};
+use robo_planning::multi_robot::{prioritized_plan, Agent, RvoConfig, RvoSim};
 use robo_planning::rng::Rng;
-use robo_planning::sampling::{self, Point2Space, SamplingConfig};
-use robo_planning::{Map2D, Obstacle, Pose2, Vec2};
+use robo_planning::sampling::{self, Point2Space, SamplingConfig, SamplingResult, StateSpace, Tree};
+use robo_planning::{coverage, dubins, reeds_shepp, tour, Map2D, Obstacle, Pose2, Vec2};
 use std::cell::RefCell;
 
-const NBUF: usize = 4;
+const NBUF: usize = 6;
 
 struct Dwa {
     pose: Pose2,
@@ -22,21 +25,29 @@ struct Dwa {
     goal: Vec2,
     movers: Vec<MovingDisc>,
     trail: Vec<Vec2>,
+    /// global A* path the local planner follows (empty: drive straight at the goal)
+    global: Vec<Vec2>,
+    progress: usize,
+    global_failed: bool,
 }
 
 struct State {
     map: Map2D,
+    input: Vec<f64>,
     bufs: [Vec<f64>; NBUF],
     dwa: Option<Dwa>,
     crowd: Option<RvoSim>,
+    arm: Option<PlanarArm>,
 }
 
 thread_local! {
     static S: RefCell<State> = RefCell::new(State {
         map: Map2D::new(Vec2::new(0.0, 0.0), Vec2::new(20.0, 12.0)),
+        input: Vec::new(),
         bufs: Default::default(),
         dwa: None,
         crowd: None,
+        arm: None,
     });
 }
 
@@ -56,6 +67,15 @@ fn push_pts(b: &mut Vec<f64>, pts: &[Vec2]) {
     }
 }
 
+fn input_pts(s: &State, n: usize, stride: usize, off: usize) -> Vec<Vec2> {
+    (0..n)
+        .map_while(|i| {
+            let k = i * stride + off;
+            Some(Vec2::new(*s.input.get(k)?, *s.input.get(k + 1)?))
+        })
+        .collect()
+}
+
 /// Pointer to output buffer `i`.
 #[no_mangle]
 pub extern "C" fn buf_ptr(i: u32) -> *const f64 {
@@ -68,6 +88,15 @@ pub extern "C" fn buf_len(i: u32) -> u32 {
     with(|s| s.bufs[i as usize % NBUF].len() as u32)
 }
 
+/// Resizes the input buffer to `n` zeros and returns where the page writes it.
+#[no_mangle]
+pub extern "C" fn input(n: u32) -> *mut f64 {
+    with(|s| {
+        s.input = vec![0.0; n as usize];
+        s.input.as_mut_ptr()
+    })
+}
+
 // ---------------------------------------------------------------- map
 
 /// Empties the map and sets its bounds.
@@ -75,9 +104,7 @@ pub extern "C" fn buf_len(i: u32) -> u32 {
 pub extern "C" fn map_reset(x0: f64, y0: f64, x1: f64, y1: f64) {
     with(|s| {
         s.map = Map2D::new(Vec2::new(x0, y0), Vec2::new(x1, y1));
-        if let Some(c) = s.crowd.as_mut() {
-            c.map = s.map.clone();
-        }
+        sync_crowd(s);
     })
 }
 
@@ -143,52 +170,82 @@ pub extern "C" fn map_is_free(x: f64, y: f64, margin: f64) -> u32 {
 
 // ---------------------------------------------------------------- point robot
 
+fn push_trees<S: Clone>(b: &mut Vec<f64>, trees: &[Tree<S>], xy: impl Fn(&S) -> Vec2, max_edges: usize) -> usize {
+    let mut nodes = 0;
+    let total: usize = trees.iter().map(|t| t.nodes.len()).sum();
+    let every = total.div_ceil(max_edges.max(1)).max(1);
+    for t in trees {
+        nodes += t.nodes.len();
+        for (k, (a, c)) in t.edges().into_iter().enumerate() {
+            if k % every == 0 {
+                let (p, q) = (xy(&a), xy(&c));
+                b.extend_from_slice(&[p.x, p.y, q.x, q.y]);
+            }
+        }
+    }
+    nodes
+}
+
 /// Plans for a disc robot of radius `margin`.
 ///
-/// `algo`: 0 Dijkstra, 1 A*, 2 weighted A* (w = 2.5), 3 RRT, 4 RRT*, 5 RRT-Connect, 6 PRM.
-/// `param`: grid resolution [m] for 0-2, iteration / sample budget for 3-6.
+/// `algo`: 0 Dijkstra, 1 A*, 2 weighted A* (weight `w`), 3 greedy best-first,
+/// 4 Theta* (any-angle), 5 RRT, 6 RRT*, 7 RRT-Connect, 8 PRM.
+/// `res` is the grid cell [m] (0-4), `iters` the iteration budget (5-8).
 ///
 /// Buffers: 0 path `x y`, 1 explored cells `x y` (grid), 2 tree edges `x0 y0 x1 y1`
-/// (sampling), 3 stats `[cost, expanded_or_iterations, nodes, smoothed_cost]`
-/// plus, for sampling planners, the shortcut-smoothed path from index 4 on.
+/// (sampling), 3 stats `[cost, expanded_or_iterations, nodes, post_cost]`,
+/// 4 post-processed path (line-of-sight pruned or shortcut-smoothed).
 /// Returns 1 when a path was found.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
-pub extern "C" fn plan_point(algo: u32, sx: f64, sy: f64, gx: f64, gy: f64, margin: f64, param: f64, seed: u32) -> u32 {
+pub extern "C" fn plan_point(
+    algo: u32,
+    sx: f64,
+    sy: f64,
+    gx: f64,
+    gy: f64,
+    margin: f64,
+    res: f64,
+    iters: u32,
+    seed: u32,
+    w: f64,
+) -> u32 {
     with(|s| {
         clear_bufs(s);
         let (start, goal) = (Vec2::new(sx, sy), Vec2::new(gx, gy));
         let map = &s.map;
         match algo {
-            0..=2 => {
-                let res = param.clamp(0.05, 1.0);
-                let g = OccupancyGrid::from_map(map, res, margin);
-                let w = [0.0, 1.0, 2.5][algo as usize];
-                let Some(r) = grid::search(&g, start, goal, w) else {
-                    return 0;
+            0..=4 => {
+                let g = OccupancyGrid::from_map(map, res.clamp(0.05, 1.0), margin);
+                let r = match algo {
+                    0 => grid::dijkstra(&g, start, goal),
+                    1 => grid::astar(&g, start, goal),
+                    2 => grid::search(&g, start, goal, w.max(1.0)),
+                    3 => grid::search(&g, start, goal, 1000.0),
+                    _ => grid::theta_star(&g, start, goal),
                 };
+                let Some(r) = r else { return 0 };
                 push_pts(&mut s.bufs[0], &r.points);
                 push_pts(&mut s.bufs[1], &r.expanded_cells);
                 let pruned = grid::prune_line_of_sight(map, &r.points, margin);
-                let pruned_len = robo_planning::geometry::path_length(&pruned);
-                s.bufs[3].extend_from_slice(&[r.cost_m, r.expanded as f64, r.expanded as f64, pruned_len]);
-                push_pts(&mut s.bufs[3], &pruned);
+                s.bufs[3].extend_from_slice(&[r.cost_m, r.expanded as f64, r.expanded as f64, path_length(&pruned)]);
+                push_pts(&mut s.bufs[4], &pruned);
                 1
             }
-            3..=6 => {
+            5..=8 => {
                 let sp = Point2Space { map, margin_m: margin };
                 let span = (map.max.x - map.min.x).max(map.max.y - map.min.y);
                 let cfg = SamplingConfig {
                     step: span / 30.0,
                     goal_bias: 0.05,
-                    max_iters: param.clamp(10.0, 50_000.0) as usize,
+                    max_iters: (iters as usize).clamp(10, 50_000),
                     goal_tolerance: span / 60.0,
                     seed: seed as u64,
                 };
                 let r = match algo {
-                    3 => sampling::rrt(&sp, &start, &goal, &cfg),
-                    4 => sampling::rrt_star(&sp, &start, &goal, &cfg, span / 10.0),
-                    5 => sampling::rrt_connect(&sp, &start, &goal, &cfg),
+                    5 => sampling::rrt(&sp, &start, &goal, &cfg),
+                    6 => sampling::rrt_star(&sp, &start, &goal, &cfg, span / 10.0),
+                    7 => sampling::rrt_connect(&sp, &start, &goal, &cfg),
                     // roadmap size: a fifth of the budget keeps PRM interactive
                     _ => sampling::prm(
                         &sp,
@@ -199,12 +256,9 @@ pub extern "C" fn plan_point(algo: u32, sx: f64, sy: f64, gx: f64, gy: f64, marg
                         seed as u64,
                     ),
                 };
-                let mut nodes = 0;
-                for t in &r.trees {
-                    nodes += t.nodes.len();
-                    for (a, b) in t.edges() {
-                        s.bufs[2].extend_from_slice(&[a.x, a.y, b.x, b.y]);
-                    }
+                let mut nodes = push_trees(&mut s.bufs[2], &r.trees, |p| *p, 20_000);
+                if algo == 8 {
+                    nodes = (cfg.max_iters / 5).clamp(50, 1200);
                 }
                 if !r.found() {
                     s.bufs[3].extend_from_slice(&[0.0, r.iterations as f64, nodes as f64, 0.0]);
@@ -212,9 +266,13 @@ pub extern "C" fn plan_point(algo: u32, sx: f64, sy: f64, gx: f64, gy: f64, marg
                 }
                 push_pts(&mut s.bufs[0], &r.path);
                 let sc = sampling::shortcut(&sp, &r.path, 300, seed as u64 + 1);
-                let sc_cost = sampling::path_cost(&sp, &sc);
-                s.bufs[3].extend_from_slice(&[r.cost, r.iterations as f64, nodes as f64, sc_cost]);
-                push_pts(&mut s.bufs[3], &sc);
+                s.bufs[3].extend_from_slice(&[
+                    r.cost,
+                    r.iterations as f64,
+                    nodes as f64,
+                    sampling::path_cost(&sp, &sc),
+                ]);
+                push_pts(&mut s.bufs[4], &sc);
                 1
             }
             _ => 0,
@@ -242,11 +300,16 @@ pub extern "C" fn car_free(x: f64, y: f64, th: f64) -> u32 {
     with(|s| hybrid_astar::car_free(&s.map, &car_cfg(4.0, false, 0.5), Pose2::new(x, y, th)) as u32)
 }
 
-/// Hybrid A* for the car. Buffers: 0 poses `x y theta dir`, 1 explored primitive ends `x y`,
-/// 3 stats `[length, expanded, cusps]`. Returns 1 when a path was found.
+/// Car planning. `method`: 0 Hybrid A* forward only, 1 Hybrid A* with reversing,
+/// 2 Dubins curve, 3 Reeds-Shepp curve (2 and 3 ignore obstacles).
+///
+/// Buffers: 0 poses `x y theta dir`, 1 explored primitive ends `x y` (Hybrid A*),
+/// 2 poses in collision `x y theta` (curves), 3 stats `[length, expanded, cusps, collisions]`.
+/// Returns 1 when a path was found.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn plan_car(
+    method: u32,
     sx: f64,
     sy: f64,
     sth: f64,
@@ -254,25 +317,51 @@ pub extern "C" fn plan_car(
     gy: f64,
     gth: f64,
     turn_r: f64,
-    reverse: u32,
     xy_res: f64,
 ) -> u32 {
     with(|s| {
         clear_bufs(s);
-        let cfg = car_cfg(turn_r.clamp(1.0, 20.0), reverse != 0, xy_res.clamp(0.2, 2.0));
-        let Some(r) = hybrid_astar::plan(&s.map, Pose2::new(sx, sy, sth), Pose2::new(gx, gy, gth), &cfg) else {
-            return 0;
+        let (start, goal) = (Pose2::new(sx, sy, sth), Pose2::new(gx, gy, gth));
+        let r_turn = turn_r.clamp(1.0, 20.0);
+        let cfg = car_cfg(r_turn, method == 1, xy_res.clamp(0.2, 2.0));
+        let (poses, dirs, expanded): (Vec<Pose2>, Vec<f64>, usize) = match method {
+            0 | 1 => {
+                let Some(r) = hybrid_astar::plan(&s.map, start, goal, &cfg) else {
+                    return 0;
+                };
+                push_pts(&mut s.bufs[1], &r.explored);
+                (r.poses, r.directions, r.expanded)
+            }
+            2 => {
+                let Some(p) = dubins::shortest(start, goal, r_turn) else {
+                    return 0;
+                };
+                let ps = p.sample_many(0.2);
+                let d = vec![1.0; ps.len()];
+                (ps, d, 0)
+            }
+            _ => {
+                let Some(p) = reeds_shepp::shortest(start, goal, r_turn) else {
+                    return 0;
+                };
+                let (ps, d) = p.sample_many(0.2).into_iter().unzip();
+                (ps, d, 0)
+            }
         };
         let mut len = 0.0;
-        for (i, (p, d)) in r.poses.iter().zip(&r.directions).enumerate() {
+        let mut hits = 0;
+        for (i, (p, d)) in poses.iter().zip(&dirs).enumerate() {
             s.bufs[0].extend_from_slice(&[p.x, p.y, p.theta_rad, *d]);
             if i > 0 {
-                len += p.pos().dist(r.poses[i - 1].pos());
+                len += p.pos().dist(poses[i - 1].pos());
+            }
+            if !hybrid_astar::car_free(&s.map, &cfg, *p) {
+                hits += 1;
+                s.bufs[2].extend_from_slice(&[p.x, p.y, p.theta_rad]);
             }
         }
-        push_pts(&mut s.bufs[1], &r.explored);
-        let cusps = r.directions.windows(2).filter(|w| w[0] != w[1]).count();
-        s.bufs[3].extend_from_slice(&[len, r.expanded as f64, cusps as f64]);
+        let cusps = dirs.windows(2).filter(|w| w[0] != w[1]).count();
+        s.bufs[3].extend_from_slice(&[len, expanded as f64, cusps as f64, hits as f64]);
         1
     })
 }
@@ -300,18 +389,36 @@ pub extern "C" fn dwa_init(x: f64, y: f64, th: f64) {
             goal: Vec2::new(x, y),
             movers: Vec::new(),
             trail: vec![Vec2::new(x, y)],
+            global: Vec::new(),
+            progress: 0,
+            global_failed: false,
         })
     })
 }
 
-/// Sets the DWA goal.
+/// Sets the DWA goal. With `global` != 0 an A* path is planned first and DWA
+/// tracks a carrot point on it; otherwise DWA heads straight for the goal.
+/// `keep_trail` != 0 keeps the driven trail (used when replanning after a map edit).
 #[no_mangle]
-pub extern "C" fn dwa_set_goal(x: f64, y: f64) {
+pub extern "C" fn dwa_set_goal(x: f64, y: f64, global: u32, keep_trail: u32) {
     with(|s| {
-        if let Some(d) = s.dwa.as_mut() {
-            d.goal = Vec2::new(x, y);
+        let State { map, dwa, .. } = s;
+        let Some(d) = dwa.as_mut() else { return };
+        d.goal = Vec2::new(x, y);
+        if keep_trail == 0 {
             d.trail.clear();
             d.trail.push(d.pose.pos());
+        }
+        d.global.clear();
+        d.progress = 0;
+        d.global_failed = false;
+        if global != 0 {
+            let r = dwa_cfg().robot_radius_m;
+            let g = OccupancyGrid::from_map(map, 0.1, r + 0.05);
+            match grid::astar(&g, d.pose.pos(), d.goal) {
+                Some(p) => d.global = grid::prune_line_of_sight(map, &p.points, r + 0.1),
+                None => d.global_failed = true,
+            }
         }
     })
 }
@@ -340,10 +447,47 @@ pub extern "C" fn dwa_clear_movers() {
     })
 }
 
+/// Pure-pursuit carrot on the global path: the first point at least `look`
+/// metres from the robot, searched forward from the robot's projection on the
+/// current segment.
+fn carrot(d: &mut Dwa, look: f64) -> Vec2 {
+    let n = d.global.len();
+    if n < 2 {
+        return d.goal;
+    }
+    let p = d.pose.pos();
+    let proj = |a: Vec2, b: Vec2| {
+        let ab = b - a;
+        let l2 = ab.dot(ab);
+        if l2 < 1e-12 {
+            1.0
+        } else {
+            ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+        }
+    };
+    // segment k runs from global[k] to global[k + 1]; move on once past its end
+    while d.progress + 2 < n && proj(d.global[d.progress], d.global[d.progress + 1]) >= 1.0 {
+        d.progress += 1;
+    }
+    for k in d.progress..n - 1 {
+        let (a, b) = (d.global[k], d.global[k + 1]);
+        let t0 = if k == d.progress { proj(a, b) } else { 0.0 };
+        let steps = ((a.dist(b) * (1.0 - t0)) / 0.05).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            let q = a.lerp(b, t0 + (1.0 - t0) * i as f64 / steps as f64);
+            if q.dist(p) >= look {
+                return q;
+            }
+        }
+    }
+    d.goal
+}
+
 /// One 0.1 s DWA control step (robot and people move).
 ///
-/// Buffers: 0 robot `[x, y, theta, v, w, goal_x, goal_y, clearance]`, 1 predicted rollout `x y`,
-/// 2 people `x y r`, 3 trail `x y`. Returns 0 driving, 1 arrived, 2 no admissible command.
+/// Buffers: 0 robot `[x, y, theta, v, w, goal_x, goal_y, clearance, carrot_x, carrot_y]`,
+/// 1 predicted rollout `x y`, 2 people `x y r`, 3 trail `x y`, 4 global path `x y`.
+/// Returns 0 driving, 1 arrived, 2 no admissible command, 3 no global path (driving straight).
 #[no_mangle]
 pub extern "C" fn dwa_step() -> u32 {
     with(|s| {
@@ -352,13 +496,14 @@ pub extern "C" fn dwa_step() -> u32 {
         let Some(d) = dwa.as_mut() else { return 2 };
         let cfg = dwa_cfg();
         let arrived = d.pose.pos().dist(d.goal) < 0.25;
-        let mut status = 0;
+        let target = carrot(d, 1.5);
+        let mut status = if d.global_failed { 3 } else { 0 };
         if arrived {
             d.v = 0.0;
             d.w = 0.0;
             status = 1;
         } else {
-            match dwa::plan_with_movers(map, &d.movers, d.pose, d.v, d.w, d.goal, &cfg) {
+            match dwa::plan_with_movers(map, &d.movers, d.pose, d.v, d.w, target, &cfg) {
                 Some(cmd) => {
                     d.v = cmd.v_mps;
                     d.w = cmd.w_radps;
@@ -374,6 +519,9 @@ pub extern "C" fn dwa_step() -> u32 {
             d.pose = p;
             if d.trail.last().is_none_or(|q| q.dist(p.pos()) > 0.05) {
                 d.trail.push(p.pos());
+                if d.trail.len() > 4000 {
+                    d.trail.drain(..1000);
+                }
             }
         }
         // people walk and bounce off walls and obstacles
@@ -384,13 +532,14 @@ pub extern "C" fn dwa_step() -> u32 {
             } else {
                 let nx = Vec2::new(m.pos.x + m.vel.x * cfg.dt_s, m.pos.y);
                 let ny = Vec2::new(m.pos.x, m.pos.y + m.vel.y * cfg.dt_s);
-                if !map.is_free(nx, m.radius_m) {
+                let (fx, fy) = (map.is_free(nx, m.radius_m), map.is_free(ny, m.radius_m));
+                if !fx {
                     m.vel.x = -m.vel.x;
                 }
-                if !map.is_free(ny, m.radius_m) {
+                if !fy {
                     m.vel.y = -m.vel.y;
                 }
-                if map.is_free(nx, m.radius_m) == map.is_free(ny, m.radius_m) {
+                if fx == fy {
                     m.vel = m.vel * -1.0;
                 }
             }
@@ -410,120 +559,169 @@ pub extern "C" fn dwa_step() -> u32 {
             d.goal.x,
             d.goal.y,
             clearance,
+            target.x,
+            target.y,
         ]);
         for m in &d.movers {
             bufs[2].extend_from_slice(&[m.pos.x, m.pos.y, m.radius_m]);
         }
         push_pts(&mut bufs[3], &d.trail);
+        push_pts(&mut bufs[4], &d.global);
         status
     })
 }
 
-// ---------------------------------------------------------------- crowd (RVO)
+// ---------------------------------------------------------------- multi-robot
 
-/// Starts a crowd of `n` robots. `scenario` 0: antipodal swap on a circle,
-/// 1: two groups crossing, 2: random start and goal positions (`seed`).
+const ROBOT_R: f64 = 0.3;
+
+/// Start and goal positions for `n` robots. `scenario` 0: antipodal swap on a
+/// circle, 1: two groups crossing, 2: random (`seed`), 3: left column to right
+/// column in reversed order. Buffer 0: `sx sy gx gy` per robot.
 #[no_mangle]
-pub extern "C" fn crowd_init(n: u32, scenario: u32, seed: u32) {
+pub extern "C" fn crowd_scenario(n: u32, scenario: u32, seed: u32) {
     with(|s| {
-        let map = s.map.clone();
-        let (c, half) = (
-            (map.min + map.max) * 0.5,
-            Vec2::new((map.max.x - map.min.x) * 0.5, (map.max.y - map.min.y) * 0.5),
-        );
+        clear_bufs(s);
+        let map = &s.map;
+        let c = (map.min + map.max) * 0.5;
+        let half = Vec2::new((map.max.x - map.min.x) * 0.5, (map.max.y - map.min.y) * 0.5);
         let rad = half.x.min(half.y) - 0.8;
         let n = n.clamp(2, 60) as usize;
-        let r = 0.3;
         let mut rng = Rng::new(seed as u64);
-        let mut agents: Vec<Agent> = Vec::new();
+        let mut starts: Vec<Vec2> = Vec::new();
+        let mut goals: Vec<Vec2> = Vec::new();
+        let pick = |taken: &[Vec2], rng: &mut Rng| {
+            for _ in 0..800 {
+                let p = Vec2::new(
+                    rng.range(map.min.x + 0.6, map.max.x - 0.6),
+                    rng.range(map.min.y + 0.6, map.max.y - 0.6),
+                );
+                if map.is_free(p, ROBOT_R + 0.1) && taken.iter().all(|q| q.dist(p) > 2.0 * ROBOT_R + 0.35) {
+                    return p;
+                }
+            }
+            c
+        };
         for i in 0..n {
-            let (pos, goal) = match scenario {
+            let (p, g) = match scenario {
                 0 => {
                     let th = 2.0 * std::f64::consts::PI * i as f64 / n as f64;
                     let p = c + Vec2::new(th.cos(), th.sin()) * rad;
                     (p, c * 2.0 - p)
                 }
-                1 => {
-                    let side = i % 2;
-                    let k = (i / 2) as f64;
-                    let rows = n.div_ceil(2) as f64;
-                    let y = c.y + (k - (rows - 1.0) / 2.0) * (2.0 * half.y - 2.0) / rows.max(1.0);
-                    let x0 = map.min.x + 1.0;
-                    let x1 = map.max.x - 1.0;
-                    if side == 0 {
+                1 | 3 => {
+                    let rows = if scenario == 1 { n.div_ceil(2) } else { n };
+                    let k = if scenario == 1 { i / 2 } else { i };
+                    let gap = (2.0 * half.y - 1.2) / rows as f64;
+                    let y = map.min.y + 0.6 + gap * (k as f64 + 0.5);
+                    let (x0, x1) = (map.min.x + 0.8, map.max.x - 0.8);
+                    if scenario == 3 {
+                        let yg = map.max.y - 0.6 - gap * (k as f64 + 0.5);
+                        (Vec2::new(x0, y), Vec2::new(x1, yg))
+                    } else if i % 2 == 0 {
                         (Vec2::new(x0, y), Vec2::new(x1, y))
                     } else {
-                        (Vec2::new(x1, y + 0.3), Vec2::new(x0, y + 0.3))
+                        (Vec2::new(x1, y + gap * 0.3), Vec2::new(x0, y + gap * 0.3))
                     }
                 }
                 _ => {
-                    let mut pick = |taken: &[Vec2]| {
-                        for _ in 0..500 {
-                            let p = Vec2::new(
-                                rng.range(map.min.x + 0.6, map.max.x - 0.6),
-                                rng.range(map.min.y + 0.6, map.max.y - 0.6),
-                            );
-                            if map.is_free(p, r + 0.1) && taken.iter().all(|q| q.dist(p) > 2.0 * r + 0.3) {
-                                return p;
-                            }
-                        }
-                        c
-                    };
-                    let starts: Vec<Vec2> = agents.iter().map(|a| a.pos).collect();
-                    let goals: Vec<Vec2> = agents.iter().map(|a| a.goal).collect();
-                    (pick(&starts), pick(&goals))
+                    let p = pick(&starts, &mut rng);
+                    let g = pick(&goals, &mut rng);
+                    (p, g)
                 }
             };
-            agents.push(Agent {
+            // scripted spots that land on an obstacle (or another robot) move to a random free one
+            let p = if map.is_free(p, ROBOT_R + 0.1) && starts.iter().all(|q| q.dist(p) > 2.0 * ROBOT_R + 0.1) {
+                p
+            } else {
+                pick(&starts, &mut rng)
+            };
+            let g = if map.is_free(g, ROBOT_R + 0.1) && goals.iter().all(|q| q.dist(g) > 2.0 * ROBOT_R + 0.1) {
+                g
+            } else {
+                pick(&goals, &mut rng)
+            };
+            starts.push(p);
+            goals.push(g);
+        }
+        for (p, g) in starts.iter().zip(&goals) {
+            s.bufs[0].extend_from_slice(&[p.x, p.y, g.x, g.y]);
+        }
+    })
+}
+
+/// Starts an RVO crowd from the input buffer (`sx sy gx gy` per robot, `n` robots).
+#[no_mangle]
+pub extern "C" fn crowd_init(n: u32) {
+    with(|s| {
+        let starts = input_pts(s, n as usize, 4, 0);
+        let goals = input_pts(s, n as usize, 4, 2);
+        let agents = starts
+            .into_iter()
+            .zip(goals)
+            .map(|(pos, goal)| Agent {
                 pos,
                 vel: Vec2::default(),
                 goal,
-                radius_m: r,
+                radius_m: ROBOT_R,
                 v_max_mps: 1.2,
-            });
-        }
+            })
+            .collect();
         s.crowd = Some(RvoSim {
             agents,
-            map,
+            map: s.map.clone(),
             cfg: RvoConfig::default(),
         });
     })
 }
 
-/// Gathers every robot around `(x, y)`: goals on a sunflower spiral, the
-/// nearest robot getting the innermost free spot.
+/// Free spots around `centre` on a sunflower spiral, assigned so that the
+/// robot nearest to the centre gets the innermost spot.
+fn gather_spots(map: &Map2D, centre: Vec2, positions: &[Vec2]) -> Vec<Vec2> {
+    let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
+    let mut spots = Vec::new();
+    let mut k = 0usize;
+    while spots.len() < positions.len() && k < 6000 {
+        let r = 0.48 * (k as f64).sqrt();
+        let th = k as f64 * golden;
+        let p = centre + Vec2::new(th.cos(), th.sin()) * r;
+        if map.is_free(p, ROBOT_R + 0.1) && spots.iter().all(|q: &Vec2| q.dist(p) > 2.0 * ROBOT_R + 0.1) {
+            spots.push(p);
+        }
+        k += 1;
+    }
+    let mut order: Vec<usize> = (0..positions.len()).collect();
+    order.sort_by(|&i, &j| positions[i].dist(centre).total_cmp(&positions[j].dist(centre)));
+    let mut goals = positions.to_vec();
+    for (n, i) in order.into_iter().enumerate() {
+        if let Some(p) = spots.get(n) {
+            goals[i] = *p;
+        }
+    }
+    goals
+}
+
+/// Goals that gather the robots whose positions are in the input buffer
+/// (`x y` per robot) around `(x, y)`. Buffer 0: `gx gy` per robot.
+#[no_mangle]
+pub extern "C" fn gather_goals(n: u32, x: f64, y: f64) {
+    with(|s| {
+        clear_bufs(s);
+        let pos = input_pts(s, n as usize, 2, 0);
+        let goals = gather_spots(&s.map, Vec2::new(x, y), &pos);
+        push_pts(&mut s.bufs[0], &goals);
+    })
+}
+
+/// Calls every RVO robot to a spot around `(x, y)`.
 #[no_mangle]
 pub extern "C" fn crowd_gather(x: f64, y: f64) {
     with(|s| {
         let Some(c) = s.crowd.as_mut() else { return };
-        let centre = Vec2::new(x, y);
-        let spacing = 0.85;
-        let golden = std::f64::consts::PI * (3.0 - 5f64.sqrt());
-        let mut spots = Vec::new();
-        let mut k = 0usize;
-        while spots.len() < c.agents.len() && k < 4000 {
-            let r = spacing * 0.55 * (k as f64).sqrt();
-            let th = k as f64 * golden;
-            let p = centre + Vec2::new(th.cos(), th.sin()) * r;
-            if c.map.is_free(p, 0.4) {
-                spots.push(p);
-            }
-            k += 1;
-        }
-        let mut order: Vec<usize> = (0..c.agents.len()).collect();
-        order.sort_by(|&i, &j| c.agents[i].pos.dist(centre).total_cmp(&c.agents[j].pos.dist(centre)));
-        for (n, i) in order.into_iter().enumerate() {
-            c.agents[i].goal = spots.get(n).copied().unwrap_or(c.agents[i].pos);
-        }
-    })
-}
-
-/// Sets the goal of robot `i`.
-#[no_mangle]
-pub extern "C" fn crowd_set_goal(i: u32, x: f64, y: f64) {
-    with(|s| {
-        if let Some(a) = s.crowd.as_mut().and_then(|c| c.agents.get_mut(i as usize)) {
-            a.goal = Vec2::new(x, y);
+        let pos: Vec<Vec2> = c.agents.iter().map(|a| a.pos).collect();
+        let goals = gather_spots(&c.map, Vec2::new(x, y), &pos);
+        for (a, g) in c.agents.iter_mut().zip(goals) {
+            a.goal = g;
         }
     })
 }
@@ -551,6 +749,233 @@ pub extern "C" fn crowd_step(k: u32) -> u32 {
     })
 }
 
+/// Prioritized space-time A* for the robots in the input buffer (`sx sy gx gy` per robot)
+/// on a grid of `cell` metres. When the given priority order fails, up to
+/// `restarts` random orders are tried (prioritized planning is incomplete and
+/// its success depends on the order).
+///
+/// Buffer 0: `[T]` followed by `T` positions `x y` per robot (robots that arrive
+/// early wait at their goal); buffer 3: `[attempts]`. Returns 1 when every robot has a plan.
+#[no_mangle]
+pub extern "C" fn prio_plan(n: u32, cell: f64, restarts: u32) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let starts = input_pts(s, n as usize, 4, 0);
+        let goals = input_pts(s, n as usize, 4, 2);
+        let cell = cell.clamp(0.2, 2.0);
+        let sep = (2.0 * ROBOT_R + 0.05).max(cell);
+        let mut order: Vec<usize> = (0..starts.len()).collect();
+        let mut rng = Rng::new(7);
+        for attempt in 0..=restarts {
+            if attempt > 0 {
+                // Fisher-Yates shuffle of the priority order
+                for i in (1..order.len()).rev() {
+                    let j = (rng.uniform() * (i + 1) as f64) as usize % (i + 1);
+                    order.swap(i, j);
+                }
+            }
+            let st: Vec<Vec2> = order.iter().map(|&i| starts[i]).collect();
+            let gl: Vec<Vec2> = order.iter().map(|&i| goals[i]).collect();
+            let Some(plans) = prioritized_plan(&s.map, &st, &gl, ROBOT_R, cell, sep, 600) else {
+                continue;
+            };
+            let mut by_robot = vec![Vec::new(); starts.len()];
+            for (k, p) in order.iter().zip(plans) {
+                by_robot[*k] = p.points;
+            }
+            let t = by_robot.iter().map(|p| p.len()).max().unwrap_or(0);
+            s.bufs[0].push(t as f64);
+            for p in &by_robot {
+                for k in 0..t {
+                    let q = p[k.min(p.len() - 1)];
+                    s.bufs[0].extend_from_slice(&[q.x, q.y]);
+                }
+            }
+            s.bufs[3].push((attempt + 1) as f64);
+            return 1;
+        }
+        s.bufs[3].push((restarts + 1) as f64);
+        0
+    })
+}
+
+// ---------------------------------------------------------------- coverage and tours
+
+/// Boustrophedon coverage. Buffers: 0 path `x y`, 1 sweeping flag per point,
+/// 3 `[length, sweeps, coverage_ratio]`.
+#[no_mangle]
+pub extern "C" fn plan_coverage(sx: f64, sy: f64, radius: f64, tool: f64) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let r = radius.clamp(0.05, 2.0);
+        let t = tool.clamp(0.1, 3.0);
+        let plan = coverage::boustrophedon(&s.map, Vec2::new(sx, sy), r, t);
+        if plan.path.len() < 2 {
+            return 0;
+        }
+        push_pts(&mut s.bufs[0], &plan.path);
+        s.bufs[1].extend(plan.sweeping.iter().map(|&b| b as u8 as f64));
+        let ratio = coverage::coverage_ratio(&s.map, &plan, r, t, 0.1);
+        s.bufs[3].extend_from_slice(&[path_length(&plan.path), plan.sweeps as f64, ratio]);
+        1
+    })
+}
+
+/// Patrol tour through the `n` goals in the input buffer (`x y` each).
+/// `method` 0: nearest neighbour + 2-opt, 1: in the given order.
+/// Buffers: 0 path `x y`, 1 visiting order, 3 `[cost]`. Returns 0 if a goal is unreachable.
+#[no_mangle]
+pub extern "C" fn plan_patrol(method: u32, sx: f64, sy: f64, radius: f64, closed: u32, n: u32) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let goals = input_pts(s, n as usize, 2, 0);
+        let start = Vec2::new(sx, sy);
+        let r = radius.clamp(0.05, 2.0);
+        if method == 0 {
+            let Some(t) = tour::plan_tour(&s.map, start, &goals, r, closed != 0) else {
+                return 0;
+            };
+            push_pts(&mut s.bufs[0], &t.path);
+            s.bufs[1].extend(t.order.iter().map(|&i| i as f64));
+            s.bufs[3].push(t.cost_m);
+            return 1;
+        }
+        let g = OccupancyGrid::from_map(&s.map, 0.1, r);
+        let mut stops = vec![start];
+        stops.extend(goals.iter().copied());
+        if closed != 0 {
+            stops.push(start);
+        }
+        let mut path = vec![start];
+        for w in stops.windows(2) {
+            let Some(p) = grid::astar(&g, w[0], w[1]) else { return 0 };
+            path.extend(grid::prune_line_of_sight(&s.map, &p.points, r).into_iter().skip(1));
+        }
+        push_pts(&mut s.bufs[0], &path);
+        s.bufs[1].extend((0..goals.len()).map(|i| i as f64));
+        s.bufs[3].push(path_length(&path));
+        1
+    })
+}
+
+// ---------------------------------------------------------------- arm
+
+/// Sets up a planar arm from the input buffer: `[base_x, base_y, limit_rad, l1, l2, ...]`.
+#[no_mangle]
+pub extern "C" fn arm_set() {
+    with(|s| {
+        if s.input.len() < 4 {
+            return;
+        }
+        let links = s.input[3..].to_vec();
+        s.arm = Some(PlanarArm::new(Vec2::new(s.input[0], s.input[1]), links, s.input[2]));
+    })
+}
+
+fn arm_space<'a>(arm: &'a PlanarArm, map: &'a Map2D) -> ArmSpace<'a> {
+    ArmSpace {
+        arm,
+        map,
+        link_margin_m: 0.06,
+    }
+}
+
+/// Collision-free IK for the end effector at `(x, y)`. Buffer 0: joint angles. Returns 1 on success.
+#[no_mangle]
+pub extern "C" fn arm_ik(x: f64, y: f64, seed: u32) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let Some(arm) = s.arm.as_ref() else { return 0 };
+        let Some(q) = arm_space(arm, &s.map).ik_valid(Vec2::new(x, y), 48, seed as u64) else {
+            return 0;
+        };
+        s.bufs[0].extend_from_slice(&q);
+        1
+    })
+}
+
+/// Joint-space planning from the pose reaching `(px, py)` to the pose reaching `(gx, gy)`.
+/// `algo`: 0 RRT, 1 RRT*, 2 RRT-Connect, 3 PRM.
+///
+/// Buffers: 0 shortcut joint path (dof values per waypoint), 1 raw joint path,
+/// 2 tree edges drawn between end-effector positions `x0 y0 x1 y1`,
+/// 3 stats `[dof, raw_cost, smooth_cost, iterations, nodes]`, 4 `q_start ++ q_goal`.
+/// Returns 1 found, 0 no path, 2 pick pose unreachable, 3 place pose unreachable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn arm_plan(algo: u32, px: f64, py: f64, gx: f64, gy: f64, iters: u32, seed: u32) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let Some(arm) = s.arm.as_ref() else { return 0 };
+        let sp = arm_space(arm, &s.map);
+        let Some(qa) = sp.ik_valid(Vec2::new(px, py), 64, 1) else {
+            return 2;
+        };
+        let Some(qb) = sp.ik_valid(Vec2::new(gx, gy), 64, 2) else {
+            return 3;
+        };
+        s.bufs[4].extend_from_slice(&qa);
+        s.bufs[4].extend_from_slice(&qb);
+        let cfg = SamplingConfig {
+            step: 0.15,
+            goal_bias: 0.1,
+            max_iters: (iters as usize).clamp(10, 50_000),
+            goal_tolerance: 0.05,
+            seed: seed as u64,
+        };
+        let r: SamplingResult<Vec<f64>> = match algo {
+            0 => sampling::rrt(&sp, &qa, &qb, &cfg),
+            // RRT* rewiring in joint space is costly: cap its budget to stay interactive
+            1 => sampling::rrt_star(
+                &sp,
+                &qa,
+                &qb,
+                &SamplingConfig {
+                    max_iters: cfg.max_iters.min(3000),
+                    ..cfg
+                },
+                0.6,
+            ),
+            2 => sampling::rrt_connect(&sp, &qa, &qb, &cfg),
+            _ => sampling::prm(&sp, &qa, &qb, (cfg.max_iters / 10).clamp(50, 600), 0.9, seed as u64),
+        };
+        let mut nodes = push_trees(&mut s.bufs[2], &r.trees, |q| arm.end_effector(q), 6000);
+        if algo == 3 {
+            nodes = (cfg.max_iters / 10).clamp(50, 600);
+        }
+        let dof = arm.dof() as f64;
+        if !r.found() {
+            s.bufs[3].extend_from_slice(&[dof, 0.0, 0.0, r.iterations as f64, nodes as f64]);
+            return 0;
+        }
+        let sc = sampling::shortcut(&sp, &r.path, 300, seed as u64 + 7);
+        for q in &sc {
+            s.bufs[0].extend_from_slice(q);
+        }
+        for q in &r.path {
+            s.bufs[1].extend_from_slice(q);
+        }
+        s.bufs[3].extend_from_slice(&[
+            dof,
+            r.cost,
+            sampling::path_cost(&sp, &sc),
+            r.iterations as f64,
+            nodes as f64,
+        ]);
+        1
+    })
+}
+
+/// Whether joint angles in the input buffer are collision-free and within limits.
+#[no_mangle]
+pub extern "C" fn arm_valid() -> u32 {
+    with(|s| {
+        let Some(arm) = s.arm.as_ref() else { return 0 };
+        let q = s.input.clone();
+        (q.len() == arm.dof() && arm_space(arm, &s.map).is_valid(&q)) as u32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,14 +984,23 @@ mod tests {
         with(|s| s.bufs[i as usize].clone())
     }
 
+    fn write(v: &[f64]) {
+        let p = input(v.len() as u32);
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len()) };
+    }
+
     #[test]
     fn point_planners_find_paths() {
         map_reset(0.0, 0.0, 20.0, 12.0);
         map_add_rect(8.0, 0.0, 9.0, 9.0);
-        for algo in 0..7 {
-            let param = if algo < 3 { 0.2 } else { 4000.0 };
-            assert_eq!(plan_point(algo, 1.0, 1.0, 18.0, 1.0, 0.3, param, 1), 1, "algo {algo}");
+        for algo in 0..9 {
+            assert_eq!(
+                plan_point(algo, 1.0, 1.0, 18.0, 1.0, 0.3, 0.2, 4000, 1, 2.0),
+                1,
+                "algo {algo}"
+            );
             assert!(read(0).len() >= 4);
+            assert!(read(4).len() >= 4);
         }
         assert_eq!(map_remove_at(8.5, 4.0), 1);
         map_obstacles();
@@ -574,22 +1008,52 @@ mod tests {
     }
 
     #[test]
-    fn car_and_live_modes_run() {
+    fn car_methods() {
         map_reset(0.0, 0.0, 30.0, 16.0);
         map_add_rect(12.0, 0.0, 14.0, 8.0);
-        assert_eq!(plan_car(3.0, 3.0, 0.0, 24.0, 3.0, 0.0, 4.0, 1, 0.5), 1);
-        dwa_init(2.0, 12.0, 0.0);
-        dwa_set_goal(25.0, 12.0);
-        dwa_add_mover(15.0, 12.0, -0.5, 0.0, 0.3);
-        let mut st = 0;
-        for _ in 0..600 {
-            st = dwa_step();
-            if st == 1 {
-                break;
+        for m in 0..4 {
+            assert_eq!(plan_car(m, 3.0, 3.0, 0.0, 24.0, 3.0, 0.0, 4.0, 0.5), 1, "method {m}");
+            let st = read(3);
+            if m < 2 {
+                assert_eq!(st[3], 0.0);
+            } else {
+                // the curves drive straight through the wall
+                assert!(st[3] > 0.0);
             }
         }
-        assert_eq!(st, 1);
-        crowd_init(8, 0, 1);
+    }
+
+    #[test]
+    fn dwa_global_escapes_trap() {
+        // U-shaped trap opening away from the goal
+        map_reset(0.0, 0.0, 20.0, 12.0);
+        map_add_rect(9.0, 3.0, 10.0, 9.0);
+        map_add_rect(6.0, 3.0, 10.0, 4.0);
+        map_add_rect(6.0, 8.0, 10.0, 9.0);
+        for (global, expect) in [(1, true), (0, false)] {
+            dwa_init(7.5, 6.0, 0.0);
+            dwa_set_goal(17.0, 6.0, global, 0);
+            let mut st = 0;
+            for _ in 0..800 {
+                st = dwa_step();
+                if st == 1 {
+                    break;
+                }
+            }
+            let r = read(0);
+            assert_eq!(st == 1, expect, "global {global}: status {st} at {:?}", &r[..3]);
+        }
+    }
+
+    #[test]
+    fn multi_robot_methods() {
+        map_reset(0.0, 0.0, 14.0, 14.0);
+        map_add_circle(7.0, 7.0, 0.8);
+        crowd_scenario(8, 0, 1);
+        let sg = read(0);
+        assert_eq!(sg.len(), 32);
+        write(&sg);
+        crowd_init(8);
         let mut done = 0;
         for _ in 0..100 {
             done = crowd_step(10);
@@ -598,5 +1062,47 @@ mod tests {
             }
         }
         assert_eq!(done, 1);
+        write(&sg);
+        assert_eq!(prio_plan(8, 0.5, 0), 1);
+        let b = read(0);
+        assert_eq!(b.len(), 1 + 8 * 2 * b[0] as usize);
+        write(&[1.0, 1.0, 13.0, 13.0]);
+        gather_goals(2, 3.0, 3.0);
+        assert_eq!(read(0).len(), 4);
+    }
+
+    #[test]
+    fn coverage_patrol_arm() {
+        map_reset(0.0, 0.0, 10.0, 8.0);
+        map_add_rect(4.0, 3.0, 6.0, 5.0);
+        assert_eq!(plan_coverage(0.5, 0.5, 0.25, 0.5), 1);
+        assert!(read(3)[2] > 0.8);
+        write(&[9.0, 7.0, 1.0, 7.0, 9.0, 1.0, 5.0, 6.5]);
+        assert_eq!(plan_patrol(0, 1.0, 1.0, 0.3, 1, 4), 1);
+        let opt = read(3)[0];
+        assert_eq!(plan_patrol(1, 1.0, 1.0, 0.3, 1, 4), 1);
+        assert!(opt <= read(3)[0] + 1e-9);
+
+        let (arm, map, pick, place) = robo_planning::scenes::arm_cell();
+        map_reset(map.min.x, map.min.y, map.max.x, map.max.y);
+        for o in &map.obstacles {
+            match *o {
+                Obstacle::Rect { min, max } => map_add_rect(min.x, min.y, max.x, max.y),
+                Obstacle::Circle { center, radius_m } => map_add_circle(center.x, center.y, radius_m),
+            }
+        }
+        let mut v = vec![arm.base.x, arm.base.y, arm.q_max_rad[0]];
+        v.extend(&arm.link_lengths_m);
+        write(&v);
+        arm_set();
+        assert_eq!(arm_ik(pick.x, pick.y, 1), 1);
+        for algo in [0, 2, 3] {
+            assert_eq!(
+                arm_plan(algo, pick.x, pick.y, place.x, place.y, 20_000, 1),
+                1,
+                "algo {algo}"
+            );
+            assert_eq!(read(0).len() % 3, 0);
+        }
     }
 }

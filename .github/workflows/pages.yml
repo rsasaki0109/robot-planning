@@ -35,7 +35,7 @@ jobs:
         run: |
           cargo build --release --target wasm32-unknown-unknown
           mkdir -p ../_site
-          cp www/index.html ../_site/
+          cp www/index.html www/app.js ../_site/
           cp target/wasm32-unknown-unknown/release/robo_planning_web.wasm ../_site/
           ls -la ../_site
       - uses: actions/upload-pages-artifact@v3
