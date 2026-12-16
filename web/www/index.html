@@ -1,0 +1,670 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>robo-planning playground</title>
+<meta name="description" content="Play with motion planners in the browser: A*, RRT*, Hybrid A*, DWA and reciprocal velocity obstacles, compiled from Rust to WebAssembly.">
+<style>
+  :root {
+    --bg: #f4f3ef; --panel: #fff; --ink: #1d2433; --muted: #6b7280; --line: #e3e1da;
+    --accent: #2563eb; --accent-2: #16a34a; --warn: #dc2626; --obst: #2b3040;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif; color: var(--ink); background: var(--bg); display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; white-space: nowrap; }
+  header h1 a { color: inherit; text-decoration: none; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  nav { display: flex; gap: 4px; flex-wrap: wrap; margin-left: auto; }
+  nav button { border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 6px 12px; border-radius: 999px; cursor: pointer; font: inherit; }
+  nav button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  main { flex: 1; display: flex; min-height: 0; }
+  #stage { flex: 1; position: relative; min-width: 0; min-height: 320px; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+  aside { width: 300px; flex: none; background: var(--panel); border-left: 1px solid var(--line); padding: 14px 16px; overflow-y: auto; }
+  aside h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 8px; }
+  aside h2:first-child { margin-top: 0; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .row label { flex: none; width: 96px; color: var(--muted); }
+  .row input[type=range] { flex: 1; min-width: 0; }
+  .row output { width: 44px; text-align: right; font-variant-numeric: tabular-nums; }
+  select, aside button { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+  select { flex: 1; min-width: 0; }
+  aside button { cursor: pointer; }
+  aside button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .tools { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+  .tools button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .stats { font-variant-numeric: tabular-nums; background: var(--bg); border-radius: 8px; padding: 8px 10px; white-space: pre-line; min-height: 3.2em; }
+  .help { color: var(--muted); font-size: 12.5px; }
+  .help b { color: var(--ink); font-weight: 600; }
+  .legend { display: grid; grid-template-columns: 18px 1fr; gap: 4px 8px; align-items: center; font-size: 12.5px; color: var(--muted); }
+  .sw { width: 18px; height: 4px; border-radius: 2px; }
+  .hidden { display: none !important; }
+  #toast { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 6px 12px; border-radius: 999px; font-size: 13px; pointer-events: none; opacity: 0; transition: opacity .2s; }
+  #toast.show { opacity: .92; }
+  @media (max-width: 760px) {
+    main { flex-direction: column; }
+    #stage { min-height: 58vh; }
+    aside { width: auto; border-left: none; border-top: 1px solid var(--line); }
+    nav { margin-left: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1><a href="https://github.com/rsasaki0109/robot-planning">robo-planning</a> playground</h1>
+    <div class="sub">Rust planners compiled to WebAssembly · Rust の経路計画をブラウザで</div>
+  </div>
+  <nav id="tabs">
+    <button data-mode="path" class="on">Path planning</button>
+    <button data-mode="car">Car parking</button>
+    <button data-mode="dwa">DWA + people</button>
+    <button data-mode="crowd">Robot crowd</button>
+  </nav>
+</header>
+<main>
+  <div id="stage"><canvas id="cv"></canvas><div id="toast"></div></div>
+  <aside>
+    <!-- tools shared by all modes -->
+    <h2>Edit map</h2>
+    <div class="tools" id="tools">
+      <button data-tool="move" class="on" title="drag start / goal (or set a goal)">Move</button>
+      <button data-tool="rect" title="drag to draw a box">Box</button>
+      <button data-tool="circle" title="drag to draw a disc">Disc</button>
+      <button data-tool="erase" title="click an obstacle to delete it">Erase</button>
+    </div>
+    <div class="btns" style="margin-top:6px">
+      <button id="clearMap">Clear obstacles</button>
+      <button id="resetMap">Reset scene</button>
+    </div>
+
+    <!-- path planning -->
+    <section data-for="path">
+      <h2>Planner</h2>
+      <div class="row"><label>Algorithm</label>
+        <select id="algo">
+          <option value="0">Dijkstra</option>
+          <option value="1" selected>A*</option>
+          <option value="2">Weighted A* (w=2.5)</option>
+          <option value="3">RRT</option>
+          <option value="4">RRT*</option>
+          <option value="5">RRT-Connect</option>
+          <option value="6">PRM</option>
+        </select>
+      </div>
+      <div class="row"><label>Robot radius</label><input type="range" id="radius" min="0.1" max="0.8" step="0.05" value="0.3"><output id="radiusO"></output></div>
+      <div class="row grid-only"><label>Grid cell</label><input type="range" id="res" min="0.1" max="0.5" step="0.05" value="0.2"><output id="resO"></output></div>
+      <div class="row samp-only"><label>Iterations</label><input type="range" id="iters" min="200" max="8000" step="100" value="3000"><output id="itersO"></output></div>
+      <div class="row samp-only"><label>Seed</label><input type="range" id="seed" min="1" max="99" step="1" value="1"><output id="seedO"></output></div>
+      <div class="row"><label>Animate</label><input type="range" id="anim" min="0" max="10" step="1" value="6"><output id="animO"></output></div>
+      <div class="btns"><button class="primary" id="plan">Plan ▶</button><button id="compare">Compare all</button></div>
+    </section>
+
+    <!-- car -->
+    <section data-for="car" class="hidden">
+      <h2>Car (Hybrid A*)</h2>
+      <div class="row"><label>Scene</label>
+        <select id="carScene"><option value="street">Parallel parking</option><option value="lot">Parking lot</option><option value="maze">Narrow turns</option></select>
+      </div>
+      <div class="row"><label>Turn radius</label><input type="range" id="turnR" min="2" max="8" step="0.5" value="4"><output id="turnRO"></output></div>
+      <div class="row"><label>Reversing</label><input type="checkbox" id="reverse" checked><span class="help">Reeds-Shepp shots</span></div>
+      <div class="btns"><button class="primary" id="planCar">Plan ▶</button><button id="replayCar">Replay drive</button></div>
+    </section>
+
+    <!-- dwa -->
+    <section data-for="dwa" class="hidden">
+      <h2>Dynamic Window Approach</h2>
+      <div class="row"><label>People</label><input type="range" id="people" min="0" max="12" step="1" value="5"><output id="peopleO"></output></div>
+      <div class="row"><label>Sim speed</label><input type="range" id="dwaSpeed" min="1" max="5" step="1" value="1"><output id="dwaSpeedO"></output></div>
+      <div class="btns"><button id="dwaPause">Pause</button><button id="dwaReset">Reset robot</button><button id="dwaShuffle">New people</button></div>
+    </section>
+
+    <!-- crowd -->
+    <section data-for="crowd" class="hidden">
+      <h2>Reciprocal velocity obstacles</h2>
+      <div class="row"><label>Scenario</label>
+        <select id="crowdScen"><option value="0">Circle swap</option><option value="1">Two groups cross</option><option value="2">Random goals</option></select>
+      </div>
+      <div class="row"><label>Robots</label><input type="range" id="crowdN" min="2" max="40" step="1" value="16"><output id="crowdNO"></output></div>
+      <div class="row"><label>Sim speed</label><input type="range" id="crowdSpeed" min="1" max="6" step="1" value="2"><output id="crowdSpeedO"></output></div>
+      <div class="btns"><button class="primary" id="crowdStart">Restart</button><button id="crowdPause">Pause</button></div>
+    </section>
+
+    <h2>Result</h2>
+    <div class="stats" id="stats">loading WebAssembly…</div>
+
+    <h2>How to play</h2>
+    <div class="help" id="help"></div>
+    <h2>Legend</h2>
+    <div class="legend" id="legend"></div>
+  </aside>
+</main>
+<script type="module">
+// ------------------------------------------------------------------ wasm
+const { instance } = await WebAssembly.instantiateStreaming(fetch('robo_planning_web.wasm'), {})
+  .catch(async () => WebAssembly.instantiate(await (await fetch('robo_planning_web.wasm')).arrayBuffer(), {}));
+const W = instance.exports;
+const buf = i => new Float64Array(W.memory.buffer, W.buf_ptr(i), W.buf_len(i)).slice();
+
+// ------------------------------------------------------------------ helpers
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+const PI = Math.PI;
+const C = {
+  free: '#fbfaf7', obst: '#2b3040', infl: 'rgba(43,48,64,0.10)', grid: '#efede6',
+  path: '#2563eb', smooth: '#16a34a', tree: 'rgba(100,116,139,0.45)', start: '#16a34a', goal: '#dc2626',
+  rev: '#dc2626', explore: [253, 186, 116], people: '#f59e0b', roll: '#a855f7',
+};
+function toast(msg, ms = 1600) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms); }
+function bindRange(id, fmt = v => v) {
+  const el = $(id), o = $(id + 'O');
+  const upd = () => { if (o) o.textContent = fmt(+el.value); };
+  el.addEventListener('input', upd); upd();
+  return el;
+}
+const lerp = (a, b, t) => a + (b - a) * t;
+const hypot = Math.hypot;
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+
+// ------------------------------------------------------------------ view (world <-> canvas)
+let view = { s: 1, ox: 0, oy: 0 }, world = { x0: 0, y0: 0, x1: 20, y1: 12 }, dpr = 1;
+function fit() {
+  dpr = window.devicePixelRatio || 1;
+  const r = cv.getBoundingClientRect();
+  cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
+  const pad = 16, ww = world.x1 - world.x0, wh = world.y1 - world.y0;
+  const s = Math.min((r.width - 2 * pad) / ww, (r.height - 2 * pad) / wh);
+  view = { s, ox: (r.width - s * ww) / 2, oy: (r.height - s * wh) / 2 };
+}
+const X = x => view.ox + (x - world.x0) * view.s;
+const Y = y => view.oy + (world.y1 - y) * view.s;
+const toWorld = (px, py) => ({ x: world.x0 + (px - view.ox) / view.s, y: world.y1 - (py - view.oy) / view.s });
+
+function clearCanvas() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = getComputedStyle(document.body).getPropertyValue('--bg');
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = C.free;
+  ctx.fillRect(X(world.x0), Y(world.y1), (world.x1 - world.x0) * view.s, (world.y1 - world.y0) * view.s);
+  // 1 m grid
+  ctx.strokeStyle = C.grid; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = Math.ceil(world.x0); x <= world.x1; x++) { ctx.moveTo(X(x), Y(world.y0)); ctx.lineTo(X(x), Y(world.y1)); }
+  for (let y = Math.ceil(world.y0); y <= world.y1; y++) { ctx.moveTo(X(world.x0), Y(y)); ctx.lineTo(X(world.x1), Y(y)); }
+  ctx.stroke();
+}
+function drawObstacles(obs, inflate = 0) {
+  for (const pass of inflate > 0 ? [1, 0] : [0]) {
+    const m = pass ? inflate : 0;
+    ctx.fillStyle = pass ? C.infl : C.obst;
+    for (const o of obs) {
+      ctx.beginPath();
+      if (o.k === 'rect') {
+        const x0 = Math.min(o.x0, o.x1), x1 = Math.max(o.x0, o.x1), y0 = Math.min(o.y0, o.y1), y1 = Math.max(o.y0, o.y1);
+        if (m > 0) ctx.roundRect(X(x0 - m), Y(y1 + m), (x1 - x0 + 2 * m) * view.s, (y1 - y0 + 2 * m) * view.s, m * view.s);
+        else ctx.rect(X(x0), Y(y1), (x1 - x0) * view.s, (y1 - y0) * view.s);
+      } else ctx.arc(X(o.x), Y(o.y), (o.r + m) * view.s, 0, 2 * PI);
+      ctx.fill();
+    }
+  }
+  ctx.strokeStyle = C.obst; ctx.lineWidth = 2;
+  ctx.strokeRect(X(world.x0), Y(world.y1), (world.x1 - world.x0) * view.s, (world.y1 - world.y0) * view.s);
+}
+function polyline(pts, stride, color, width, dash = []) {
+  if (pts.length < 2 * stride) return;
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.setLineDash(dash); ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(X(pts[0]), Y(pts[1]));
+  for (let i = stride; i < pts.length; i += stride) ctx.lineTo(X(pts[i]), Y(pts[i + 1]));
+  ctx.stroke(); ctx.setLineDash([]);
+}
+function disc(x, y, r, fill, stroke = null, lw = 2) {
+  ctx.beginPath(); ctx.arc(X(x), Y(y), Math.max(r * view.s, 3), 0, 2 * PI);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+}
+function marker(p, color, label) {
+  disc(p.x, p.y, 0, color, '#fff', 2.5);
+  ctx.beginPath(); ctx.arc(X(p.x), Y(p.y), 9, 0, 2 * PI); ctx.fillStyle = color; ctx.fill();
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5; ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(label, X(p.x), Y(p.y) + 0.5);
+}
+function car(p, color, alpha = 1, dir = 1) {
+  // rear-axle pose; body 4.6 m x 1.9 m, rear overhang 0.9 m
+  ctx.save(); ctx.globalAlpha = alpha;
+  ctx.translate(X(p.x), Y(p.y)); ctx.rotate(-p.th);
+  const s = view.s, L = 4.6, Wd = 1.9, back = 0.9;
+  ctx.fillStyle = color; ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.roundRect(-back * s, -Wd / 2 * s, L * s, Wd * s, 0.35 * s); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.beginPath(); ctx.roundRect((L - back - 1.5) * s, -0.75 * s, 0.7 * s, 1.5 * s, 0.15 * s); ctx.fill();
+  ctx.beginPath(); ctx.moveTo((L - back - 0.2) * s, 0); ctx.lineTo((L - back - 0.65) * s, 0.35 * s); ctx.lineTo((L - back - 0.65) * s, -0.35 * s); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+// ------------------------------------------------------------------ modes
+const R = (x0, y0, x1, y1) => ({ k: 'rect', x0, y0, x1, y1 });
+const D = (x, y, r) => ({ k: 'circle', x, y, r });
+const SCENES = {
+  path: () => ({
+    world: { x0: 0, y0: 0, x1: 20, y1: 12 },
+    obs: [R(3.5, 0, 4.7, 8), R(7, 4, 8.2, 12), R(10.5, 0, 11.7, 8), R(14, 4, 15.2, 12), D(17.5, 6, 0.6), D(1.8, 8, 0.5)],
+    start: { x: 1, y: 1 }, goal: { x: 18.8, y: 10.8 },
+  }),
+  street: () => ({
+    world: { x0: 0, y0: -1, x1: 30, y1: 12 },
+    obs: [R(0, -1, 30, 0.2), R(3, 0.2, 7.4, 2.2), R(8, 0.2, 12.4, 2.2), R(18.6, 0.2, 23, 2.2), R(23.6, 0.2, 28, 2.2), R(0, 10, 30, 12)],
+    start: { x: 4, y: 6, th: 0 }, goal: { x: 14.2, y: 1.2, th: 0 },
+  }),
+  lot: () => {
+    const obs = [];
+    for (let i = 0; i < 7; i++) { const x = 10 + i * 5; if (i !== 4) obs.push(R(x, 24, x + 2.6, 30)); }
+    obs.push(R(12, 10, 40, 14), D(6, 20, 1.5));
+    return { world: { x0: 0, y0: 0, x1: 50, y1: 30 }, obs, start: { x: 4, y: 4, th: 0 }, goal: { x: 31.3, y: 26.2, th: PI / 2 } };
+  },
+  maze: () => ({
+    world: { x0: 0, y0: 0, x1: 36, y1: 24 },
+    obs: [R(10, 0, 12, 15), R(22, 9, 24, 24), D(30, 5, 1.5), D(5, 18, 1.8)],
+    start: { x: 4, y: 4, th: PI / 2 }, goal: { x: 31, y: 18, th: -PI / 2 },
+  }),
+  dwa: () => ({
+    world: { x0: 0, y0: 0, x1: 20, y1: 12 },
+    obs: [R(5, 0, 6, 4), R(5, 8, 6, 12), R(12, 3, 13.2, 9), D(16.5, 2.5, 0.7), D(9, 6, 0.6)],
+    start: { x: 1.5, y: 6, th: 0 }, goal: { x: 18.5, y: 9.5 },
+  }),
+  crowd: () => ({ world: { x0: 0, y0: 0, x1: 14, y1: 14 }, obs: [D(7, 7, 0.8)] }),
+};
+
+let mode = 'path', tool = 'move';
+let sc = SCENES.path();
+const keep = {}; // per-scene edited state, so switching tabs does not lose edits
+
+function syncMap() {
+  W.map_reset(world.x0, world.y0, world.x1, world.y1);
+  for (const o of sc.obs) {
+    if (o.k === 'rect') W.map_add_rect(o.x0, o.y0, o.x1, o.y1); else W.map_add_circle(o.x, o.y, o.r);
+  }
+}
+function sceneKey() { return mode === 'car' ? $('carScene').value : mode; }
+function loadScene(fresh = false) {
+  const key = sceneKey();
+  sc = (!fresh && keep[key]) || SCENES[key]();
+  keep[key] = sc;
+  world = sc.world; fit(); syncMap();
+  MODES[mode].enter?.();
+}
+
+// ------------------------------------------------------------------ PATH mode
+const algoNames = ['Dijkstra', 'A*', 'Weighted A*', 'RRT', 'RRT*', 'RRT-Connect', 'PRM'];
+const pathM = {
+  res: null, anim: 0, animStart: 0, animDur: 0,
+  enter() { this.plan(true); },
+  isGrid() { return +$('algo').value < 3; },
+  plan(animate = false, quiet = false) {
+    const a = +$('algo').value, grid = a < 3;
+    const t0 = performance.now();
+    const ok = W.plan_point(a, sc.start.x, sc.start.y, sc.goal.x, sc.goal.y, +$('radius').value,
+      grid ? +$('res').value : +$('iters').value, +$('seed').value);
+    const ms = performance.now() - t0;
+    const st = buf(3);
+    this.res = { ok, a, ms, path: buf(0), cells: buf(1), edges: buf(2), stats: st.slice(0, 4), smooth: st.slice(4) };
+    const speed = +$('anim').value;
+    this.animDur = animate && speed > 0 ? 3200 / speed : 0;
+    this.animStart = performance.now();
+    if (!quiet) { $('stats').style.fontFamily = ''; this.stats(); }
+  },
+  stats() {
+    const r = this.res; if (!r) return;
+    const name = algoNames[r.a];
+    if (!r.ok) { $('stats').textContent = `${name}: no path ✗\n(${r.ms.toFixed(1)} ms)`; return; }
+    const [cost, n, nodes, sm] = r.stats;
+    $('stats').textContent = r.a < 3
+      ? `${name}: ${cost.toFixed(2)} m\nexpanded ${n} cells · ${r.ms.toFixed(1)} ms\nline-of-sight pruned: ${sm.toFixed(2)} m`
+      : `${name}: ${cost.toFixed(2)} m\n${r.a === 6 ? `${nodes} roadmap nodes` : `${n} iterations · ${nodes} nodes`} · ${r.ms.toFixed(1)} ms\nshortcut-smoothed: ${sm.toFixed(2)} m`;
+  },
+  compare() {
+    const lines = [];
+    for (let a = 0; a < 7; a++) {
+      const t0 = performance.now();
+      const ok = W.plan_point(a, sc.start.x, sc.start.y, sc.goal.x, sc.goal.y, +$('radius').value,
+        a < 3 ? +$('res').value : +$('iters').value, +$('seed').value);
+      const ms = performance.now() - t0, st = buf(3);
+      lines.push(`${algoNames[a].padEnd(12, ' ')} ${ok ? st[0].toFixed(2).padStart(6) + ' m' : '   — '}  ${ms.toFixed(1).padStart(6)} ms`);
+    }
+    this.plan(false, true);
+    $('stats').textContent = lines.join('\n');
+    $('stats').style.fontFamily = 'ui-monospace, monospace';
+  },
+  draw(now) {
+    clearCanvas(); drawObstacles(sc.obs, +$('radius').value);
+    const r = this.res;
+    if (r) {
+      const t = this.animDur ? Math.min(1, (now - this.animStart) / this.animDur) : 1;
+      // explored cells, coloured by expansion order
+      const nc = r.cells.length / 2, shown = Math.floor(nc * t), cs = +$('res').value * view.s;
+      for (let i = 0; i < shown; i++) {
+        const k = i / Math.max(1, nc), c = C.explore;
+        ctx.fillStyle = `rgba(${c[0] - 40 * k | 0},${c[1] - 60 * k | 0},${c[2] + 40 * k | 0},0.55)`;
+        ctx.fillRect(X(r.cells[2 * i]) - cs / 2, Y(r.cells[2 * i + 1]) - cs / 2, cs, cs);
+      }
+      // trees
+      const ne = r.edges.length / 4, se = Math.floor(ne * t);
+      ctx.strokeStyle = C.tree; ctx.lineWidth = 1; ctx.beginPath();
+      for (let i = 0; i < se; i++) { const e = 4 * i; ctx.moveTo(X(r.edges[e]), Y(r.edges[e + 1])); ctx.lineTo(X(r.edges[e + 2]), Y(r.edges[e + 3])); }
+      ctx.stroke();
+      if (t >= 1 && r.ok) {
+        polyline(r.smooth, 2, C.smooth, 2.5, [6, 5]);
+        polyline(r.path, 2, C.path, 3.5);
+      }
+    }
+    marker(sc.start, C.start, 'S'); marker(sc.goal, C.goal, 'G');
+  },
+  handles() { return [sc.start, sc.goal]; },
+  onDrag() {
+    // grid search is fast enough to follow the pointer; sampling planners run on release
+    const a = +$('algo').value;
+    if (a < 3 || ((a === 3 || a === 5) && +$('iters').value <= 4000)) this.plan(false); else this.res = null;
+  },
+  onDrop() { this.plan(true); },
+  onEdit() { this.plan(true); },
+  help: `<b>Drag S / G</b> to move start and goal — the plan updates live.<br><b>Box / Disc</b>: drag on the map to add an obstacle. <b>Erase</b>: click one.<br>The shaded band is the robot radius the planner keeps clear.`,
+  legend: [[C.path, 'planned path'], [C.smooth, 'pruned / shortcut path'], ['rgb(253,186,116)', 'expanded cells (grid)'], ['rgb(148,163,184)', 'search tree / roadmap']],
+};
+
+// ------------------------------------------------------------------ CAR mode
+const carM = {
+  res: null, t0: 0, explDur: 900, driveDur: 0,
+  enter() { this.plan(); },
+  plan() {
+    const t0 = performance.now();
+    const res = $('carScene').value === 'lot' ? 0.5 : 0.3;
+    const ok = W.plan_car(sc.start.x, sc.start.y, sc.start.th, sc.goal.x, sc.goal.y, sc.goal.th, +$('turnR').value, $('reverse').checked ? 1 : 0, res);
+    const ms = performance.now() - t0;
+    this.res = { ok, ms, poses: buf(0), expl: buf(1), st: buf(3) };
+    this.t0 = performance.now();
+    this.driveDur = ok ? Math.max(2500, this.res.st[0] * 260) : 0;
+    if (ok) {
+      const [len, n, cusps] = this.res.st;
+      $('stats').textContent = `Hybrid A*: ${len.toFixed(1)} m, ${cusps} direction change${cusps === 1 ? '' : 's'}\nexpanded ${n} nodes · ${ms.toFixed(0)} ms`;
+    } else {
+      const free = W.car_free(sc.start.x, sc.start.y, sc.start.th) && W.car_free(sc.goal.x, sc.goal.y, sc.goal.th);
+      $('stats').textContent = free ? `no path found ✗ (${ms.toFixed(0)} ms)\ntry enabling reversing or a smaller turn radius` : `start or goal pose is in collision ✗`;
+    }
+  },
+  replay() { this.t0 = performance.now() - this.explDur; },
+  poseAt(i) { const p = this.res.poses; return { x: p[4 * i], y: p[4 * i + 1], th: p[4 * i + 2], d: p[4 * i + 3] }; },
+  draw(now) {
+    clearCanvas(); drawObstacles(sc.obs);
+    const r = this.res;
+    for (const [p, c] of [[sc.start, C.start], [sc.goal, C.goal]]) {
+      const free = W.car_free(p.x, p.y, p.th);
+      car(p, free ? c : '#888', 0.35);
+    }
+    if (r) {
+      const te = Math.min(1, (now - this.t0) / this.explDur);
+      const ne = r.expl.length / 2, show = Math.floor(ne * te);
+      ctx.fillStyle = 'rgba(234,140,60,0.35)';
+      for (let i = 0; i < show; i++) ctx.fillRect(X(r.expl[2 * i]) - 1.5, Y(r.expl[2 * i + 1]) - 1.5, 3, 3);
+      if (r.ok && te >= 1) {
+        const n = r.poses.length / 4;
+        // path coloured by direction
+        for (let i = 1; i < n; i++) {
+          const a = this.poseAt(i - 1), b = this.poseAt(i);
+          ctx.strokeStyle = b.d < 0 ? C.rev : C.path; ctx.lineWidth = 3; ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.moveTo(X(a.x), Y(a.y)); ctx.lineTo(X(b.x), Y(b.y)); ctx.stroke();
+        }
+        // ghost cars every ~3 m
+        let acc = 0;
+        for (let i = 1; i < n; i++) {
+          const a = this.poseAt(i - 1), b = this.poseAt(i); acc += hypot(b.x - a.x, b.y - a.y);
+          if (acc > 3.5) { acc = 0; car(b, b.d < 0 ? C.rev : C.path, 0.12); }
+        }
+        // driving car
+        const td = ((now - this.t0 - this.explDur) / this.driveDur);
+        const k = Math.min(n - 1, Math.max(0, Math.floor(Math.min(1, td) * (n - 1))));
+        const p = this.poseAt(k);
+        car(p, p.d < 0 ? C.rev : C.path, 1);
+      }
+    }
+    this.drawHandles();
+  },
+  drawHandles() {
+    for (const [p, c, l] of [[sc.start, C.start, 'S'], [sc.goal, C.goal, 'G']]) {
+      const h = this.knob(p);
+      ctx.strokeStyle = c; ctx.lineWidth = 2; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(X(p.x), Y(p.y)); ctx.lineTo(X(h.x), Y(h.y)); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(X(h.x), Y(h.y), 7, 0, 2 * PI); ctx.fillStyle = '#fff'; ctx.fill(); ctx.strokeStyle = c; ctx.lineWidth = 2.5; ctx.stroke();
+      marker(p, c, l);
+    }
+  },
+  knob(p) { const L = Math.max(5.0, 60 / view.s); return { x: p.x + L * Math.cos(p.th), y: p.y + L * Math.sin(p.th), rot: p }; },
+  handles() { return [sc.start, sc.goal, this.knob(sc.start), this.knob(sc.goal)]; },
+  onDrag() { this.res = null; $('stats').textContent = 'release to plan…'; },
+  onDrop() { this.plan(); },
+  onEdit() { this.plan(); },
+  help: `<b>Drag S / G</b> to move the car poses, <b>drag the white knob</b> to rotate them. Grey = pose in collision.<br>Orange dots are the poses Hybrid A* explored; <span style="color:#dc2626">red</span> segments are driven in reverse.`,
+  legend: [[C.path, 'forward'], [C.rev, 'reverse'], ['rgb(234,140,60)', 'explored primitives']],
+};
+
+// ------------------------------------------------------------------ DWA mode
+let rng = 7;
+const rand = () => ((rng = (rng * 1103515245 + 12345) % 2147483648) / 2147483648);
+const dwaM = {
+  paused: false, last: null, status: 0,
+  enter() { this.reset(); },
+  reset() {
+    W.dwa_init(sc.start.x, sc.start.y, sc.start.th);
+    W.dwa_set_goal(sc.goal.x, sc.goal.y);
+    this.people();
+    this.step();
+  },
+  people() {
+    W.dwa_clear_movers();
+    const n = +$('people').value;
+    for (let i = 0, tries = 0; i < n && tries < 500; tries++) {
+      const x = lerp(world.x0 + 1, world.x1 - 1, rand()), y = lerp(world.y0 + 1, world.y1 - 1, rand());
+      if (!W.map_is_free(x, y, 0.5) || hypot(x - sc.start.x, y - sc.start.y) < 2.5) continue;
+      const a = rand() * 2 * PI, v = 0.4 + 0.5 * rand();
+      W.dwa_add_mover(x, y, v * Math.cos(a), v * Math.sin(a), 0.3); i++;
+    }
+  },
+  step() {
+    this.status = W.dwa_step();
+    this.last = { robot: buf(0), roll: buf(1), people: buf(2), trail: buf(3) };
+  },
+  tick() { if (!this.paused) for (let i = 0; i < +$('dwaSpeed').value; i++) this.step(); },
+  draw() {
+    this.tick();
+    clearCanvas(); drawObstacles(sc.obs, 0.3);
+    const L = this.last; if (!L) return;
+    const [x, y, th, v, w, gx, gy, clr] = L.robot;
+    polyline(L.trail, 2, 'rgba(37,99,235,0.45)', 2);
+    for (let i = 0; i < L.people.length; i += 3) disc(L.people[i], L.people[i + 1], L.people[i + 2], C.people, '#fff', 1.5);
+    polyline(L.roll, 2, C.roll, 2.5, [4, 4]);
+    marker({ x: gx, y: gy }, C.goal, 'G');
+    disc(x, y, 0.3, C.path, '#fff', 2);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(X(x), Y(y)); ctx.lineTo(X(x + 0.3 * Math.cos(th)), Y(y + 0.3 * Math.sin(th))); ctx.stroke();
+    const s = ['driving', 'arrived ✓ — click the map for a new goal', 'blocked: no safe command ✗'][this.status];
+    $('stats').textContent = `${s}\nv = ${v.toFixed(2)} m/s · ω = ${w.toFixed(2)} rad/s\nclearance ${Math.max(0, clr).toFixed(2)} m`;
+  },
+  handles() { return []; },
+  onClick(p) { sc.goal = { x: p.x, y: p.y }; W.dwa_set_goal(p.x, p.y); },
+  onEdit() {},
+  help: `<b>Click</b> the map to send the robot to a new goal. Orange discs are people walking at constant velocity; the robot checks every rollout step against their predicted positions.<br>The dashed purple line is the chosen rollout. Add boxes or discs while it drives.`,
+  legend: [[C.path, 'robot & trail'], [C.roll, 'chosen rollout (2 s)'], [C.people, 'people']],
+};
+
+// ------------------------------------------------------------------ CROWD mode
+const crowdM = {
+  paused: false, ag: null, gap: Infinity, minGap: Infinity, trails: [], done: 0, t: 0,
+  enter() { this.restart(); },
+  restart() {
+    W.crowd_init(+$('crowdN').value, +$('crowdScen').value, (Math.random() * 1e6) | 0);
+    this.trails = []; this.minGap = Infinity; this.t = 0; this.step(0);
+  },
+  step(k) {
+    this.done = W.crowd_step(k); this.ag = buf(0); this.gap = buf(3)[0];
+    if (k) { this.minGap = Math.min(this.minGap, this.gap); this.t += k * 0.05; }
+    const n = this.ag.length / 7;
+    for (let i = 0; i < n; i++) {
+      (this.trails[i] ||= []).push(this.ag[7 * i], this.ag[7 * i + 1]);
+      if (this.trails[i].length > 240) this.trails[i].splice(0, 2);
+    }
+  },
+  draw() {
+    if (!this.paused && !this.done) this.step(+$('crowdSpeed').value);
+    clearCanvas(); drawObstacles(sc.obs);
+    const a = this.ag; if (!a) return;
+    const n = a.length / 7;
+    for (let i = 0; i < n; i++) {
+      const hue = (360 * i / n) | 0, o = 7 * i;
+      polyline(this.trails[i] || [], 2, `hsla(${hue},70%,50%,0.35)`, 2);
+      ctx.strokeStyle = `hsla(${hue},70%,45%,0.8)`; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(X(a[o + 4]) - 4, Y(a[o + 5]) - 4); ctx.lineTo(X(a[o + 4]) + 4, Y(a[o + 5]) + 4);
+      ctx.moveTo(X(a[o + 4]) + 4, Y(a[o + 5]) - 4); ctx.lineTo(X(a[o + 4]) - 4, Y(a[o + 5]) + 4); ctx.stroke();
+    }
+    for (let i = 0; i < n; i++) {
+      const hue = (360 * i / n) | 0, o = 7 * i;
+      disc(a[o], a[o + 1], a[o + 6], `hsl(${hue},70%,50%)`, '#fff', 1.5);
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath();
+      ctx.moveTo(X(a[o]), Y(a[o + 1])); ctx.lineTo(X(a[o] + a[o + 2] * 0.35), Y(a[o + 1] + a[o + 3] * 0.35)); ctx.stroke();
+    }
+    $('stats').textContent = `${n} robots · t = ${this.t.toFixed(1)} s ${this.done ? '· all arrived ✓' : ''}\nsmallest gap so far: ${isFinite(this.minGap) ? this.minGap.toFixed(3) + ' m' : '—'}${this.minGap < 0 ? ' (contact!)' : ''}`;
+  },
+  handles() { return []; },
+  onClick(p) { W.crowd_gather(p.x, p.y); this.done = 0; },
+  onEdit() {},
+  help: `Every robot picks its own velocity from a fan of candidates, avoiding the <i>reciprocal</i> velocity obstacle of each neighbour — no shared plan.<br><b>Click</b> the map to call all robots to that spot. Draw obstacles while they move.`,
+  legend: [['hsl(200,70%,50%)', 'robot (line = velocity)'], ['hsla(200,70%,50%,0.4)', 'trail; × = goal']],
+};
+
+const MODES = { path: pathM, car: carM, dwa: dwaM, crowd: crowdM };
+
+// ------------------------------------------------------------------ pointer interaction
+let drag = null;
+function hitHandle(w) {
+  const hs = MODES[mode].handles();
+  let best = null, bd = 14 / view.s;
+  for (const h of hs) { const d = hypot(h.x - w.x, h.y - w.y); if (d < bd) { bd = d; best = h; } }
+  return best;
+}
+cv.addEventListener('pointerdown', e => {
+  const r = cv.getBoundingClientRect(), w = toWorld(e.clientX - r.left, e.clientY - r.top);
+  cv.setPointerCapture(e.pointerId);
+  if (tool === 'erase') {
+    const i = sc.obs.findLastIndex(o => o.k === 'rect'
+      ? w.x >= Math.min(o.x0, o.x1) && w.x <= Math.max(o.x0, o.x1) && w.y >= Math.min(o.y0, o.y1) && w.y <= Math.max(o.y0, o.y1)
+      : hypot(w.x - o.x, w.y - o.y) <= o.r);
+    if (i >= 0) { sc.obs.splice(i, 1); syncMap(); MODES[mode].onEdit(); }
+    return;
+  }
+  if (tool === 'rect' || tool === 'circle') {
+    const o = tool === 'rect' ? R(w.x, w.y, w.x, w.y) : D(w.x, w.y, 0.05);
+    sc.obs.push(o); drag = { obs: o, from: w };
+    return;
+  }
+  const h = hitHandle(w);
+  if (h) { drag = { handle: h }; return; }
+  MODES[mode].onClick?.(w);
+});
+cv.addEventListener('pointermove', e => {
+  const r = cv.getBoundingClientRect(), w = toWorld(e.clientX - r.left, e.clientY - r.top);
+  if (!drag) {
+    cv.style.cursor = tool === 'move' ? (hitHandle(w) ? 'grab' : (MODES[mode].onClick ? 'crosshair' : 'default')) : 'crosshair';
+    return;
+  }
+  const cx = Math.min(world.x1, Math.max(world.x0, w.x)), cy = Math.min(world.y1, Math.max(world.y0, w.y));
+  if (drag.obs) {
+    const o = drag.obs;
+    if (o.k === 'rect') { o.x1 = cx; o.y1 = cy; } else o.r = Math.max(0.05, hypot(cx - o.x, cy - o.y));
+  } else if (drag.handle.rot) {
+    const p = drag.handle.rot; p.th = Math.atan2(w.y - p.y, w.x - p.x);
+    MODES[mode].onDrag?.();
+  } else {
+    drag.handle.x = cx; drag.handle.y = cy;
+    MODES[mode].onDrag?.();
+  }
+});
+const endDrag = () => {
+  if (!drag) return;
+  if (drag.obs) {
+    const o = drag.obs;
+    const tiny = o.k === 'rect' ? Math.abs(o.x1 - o.x0) < 0.1 || Math.abs(o.y1 - o.y0) < 0.1 : o.r < 0.1;
+    if (tiny) {
+      sc.obs.pop();
+      if (o.k === 'rect') toast('drag to draw a box');
+      else { o.r = 0.5; sc.obs.push(o); }
+    }
+    if (o.k === 'rect') { [o.x0, o.x1] = [Math.min(o.x0, o.x1), Math.max(o.x0, o.x1)]; [o.y0, o.y1] = [Math.min(o.y0, o.y1), Math.max(o.y0, o.y1)]; }
+    syncMap(); MODES[mode].onEdit();
+  } else MODES[mode].onDrop?.();
+  drag = null;
+};
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+
+// ------------------------------------------------------------------ UI wiring
+function setMode(m) {
+  mode = m;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+  document.querySelectorAll('aside section').forEach(s => s.classList.toggle('hidden', s.dataset.for !== m));
+  $('help').innerHTML = MODES[m].help;
+  $('legend').innerHTML = MODES[m].legend.map(([c, t]) => `<span class="sw" style="background:${c}"></span><span>${t}</span>`).join('');
+  $('stats').style.fontFamily = '';
+  history.replaceState(null, '', '#' + m);
+  loadScene();
+}
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+document.querySelectorAll('#tools button').forEach(b => b.onclick = () => {
+  tool = b.dataset.tool;
+  document.querySelectorAll('#tools button').forEach(x => x.classList.toggle('on', x === b));
+});
+$('clearMap').onclick = () => {
+  // keep the street's kerb and far wall in the parallel-parking scene
+  sc.obs = mode === 'car' && $('carScene').value === 'street' ? sc.obs.filter(o => o.k === 'rect' && (o.x1 - o.x0) >= 29) : [];
+  syncMap(); MODES[mode].onEdit();
+};
+$('resetMap').onclick = () => loadScene(true);
+
+bindRange('radius', v => v.toFixed(2)); bindRange('res', v => v.toFixed(2)); bindRange('iters'); bindRange('seed'); bindRange('anim', v => v ? v : 'off');
+const syncAlgoUi = () => {
+  const g = pathM.isGrid();
+  document.querySelectorAll('.grid-only').forEach(e => e.classList.toggle('hidden', !g));
+  document.querySelectorAll('.samp-only').forEach(e => e.classList.toggle('hidden', g));
+};
+$('algo').onchange = () => { syncAlgoUi(); pathM.plan(true); };
+for (const id of ['radius', 'res', 'iters', 'seed']) $(id).addEventListener('change', () => pathM.plan(true));
+$('plan').onclick = () => pathM.plan(true);
+$('compare').onclick = () => pathM.compare();
+syncAlgoUi();
+
+bindRange('turnR', v => v.toFixed(1) + ' m');
+$('carScene').onchange = () => loadScene();
+$('reverse').onchange = () => carM.plan();
+$('turnR').addEventListener('change', () => carM.plan());
+$('planCar').onclick = () => carM.plan();
+$('replayCar').onclick = () => carM.replay();
+
+bindRange('people'); bindRange('dwaSpeed', v => v + '×');
+$('people').addEventListener('change', () => dwaM.people());
+$('dwaPause').onclick = e => { dwaM.paused = !dwaM.paused; e.target.textContent = dwaM.paused ? 'Resume' : 'Pause'; };
+$('dwaReset').onclick = () => dwaM.reset();
+$('dwaShuffle').onclick = () => dwaM.people();
+
+bindRange('crowdN'); bindRange('crowdSpeed', v => v + '×');
+$('crowdStart').onclick = () => crowdM.restart();
+$('crowdScen').onchange = () => crowdM.restart();
+$('crowdN').addEventListener('change', () => crowdM.restart());
+$('crowdPause').onclick = e => { crowdM.paused = !crowdM.paused; e.target.textContent = crowdM.paused ? 'Resume' : 'Pause'; };
+
+new ResizeObserver(() => fit()).observe($('stage'));
+function frame(now) { MODES[mode].draw(now); requestAnimationFrame(frame); }
+const initial = location.hash.slice(1);
+setMode(MODES[initial] ? initial : 'path');
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

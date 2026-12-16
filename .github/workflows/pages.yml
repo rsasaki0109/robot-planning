@@ -1,0 +1,54 @@
+name: Playground (GitHub Pages)
+# Builds the WebAssembly playground in web/ on every push and deploys it to
+# GitHub Pages from the default branch.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - name: Check and test the bindings
+        working-directory: web
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --release
+      - name: Build wasm
+        working-directory: web
+        run: |
+          cargo build --release --target wasm32-unknown-unknown
+          mkdir -p ../_site
+          cp www/index.html ../_site/
+          cp target/wasm32-unknown-unknown/release/robo_planning_web.wasm ../_site/
+          ls -la ../_site
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -11,6 +11,9 @@ different controllers.
 
 ![robo-planning hero](docs/media/hero.gif)
 
+**▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — A*, RRT*, Hybrid A* parking, DWA among people and a robot crowd, compiled to WebAssembly ([web/](web/)).
+ブラウザで障害物を置いたりスタート・ゴールを動かしたりして遊べます。
+
 ## Gallery by task
 
 | | |
