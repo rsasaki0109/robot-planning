@@ -33,23 +33,38 @@ let seedRng = 12345;
 const rand = () => ((seedRng = (seedRng * 1103515245 + 12345) % 2147483648) / 2147483648);
 
 // ------------------------------------------------------------------ view (world <-> canvas)
-let view = { s: 1, ox: 0, oy: 0 }, world = { x0: 0, y0: 0, x1: 20, y1: 12 }, dpr = 1;
+// One view per panel; most tasks use one panel, the multi-robot task one per method.
+let view = { s: 1, ox: 0, oy: 0, w: 0, h: 0, px: 0, py: 0 }, panels = [view];
+let world = { x0: 0, y0: 0, x1: 20, y1: 12 }, dpr = 1;
+let panelCount = () => 1; // set per task
 function fit() {
   dpr = window.devicePixelRatio || 1;
   const r = cv.getBoundingClientRect();
   cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr);
-  const pad = 16, ww = world.x1 - world.x0, wh = world.y1 - world.y0;
-  const s = Math.min((r.width - 2 * pad) / ww, (r.height - 2 * pad) / wh);
-  view = { s, ox: (r.width - s * ww) / 2, oy: (r.height - s * wh) / 2 };
+  const k = Math.max(1, panelCount());
+  const ww = world.x1 - world.x0, wh = world.y1 - world.y0, pad = 16;
+  // side by side or stacked, whichever gives the larger map
+  const sSide = Math.min((r.width / k - 2 * pad) / ww, (r.height - 2 * pad - 22) / wh);
+  const sStack = Math.min((r.width - 2 * pad) / ww, (r.height / k - 2 * pad - 22) / wh);
+  const side = sSide >= sStack;
+  panels = [];
+  for (let i = 0; i < k; i++) {
+    const pw = side ? r.width / k : r.width, ph = side ? r.height : r.height / k;
+    const px = side ? i * pw : 0, py = side ? 0 : i * ph;
+    const top = k > 1 ? 22 : 0;
+    const s = side ? sSide : sStack;
+    panels.push({ s, ox: px + (pw - s * ww) / 2, oy: py + top + (ph - top - s * wh) / 2, px, py, w: pw, h: ph });
+  }
+  view = panels[0];
 }
 const X = x => view.ox + (x - world.x0) * view.s;
 const Y = y => view.oy + (world.y1 - y) * view.s;
 const toWorld = (px, py) => ({ x: world.x0 + (px - view.ox) / view.s, y: world.y1 - (py - view.oy) / view.s });
+const panelAt = (px, py) => Math.max(0, panels.findIndex(v => px >= v.px && px < v.px + v.w && py >= v.py && py < v.py + v.h));
 
-function clearCanvas() {
+function clearCanvas(bg = true) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#f4f3ef';
-  ctx.fillRect(0, 0, cv.width, cv.height);
+  if (bg) { ctx.fillStyle = '#f4f3ef'; ctx.fillRect(0, 0, cv.width, cv.height); }
   ctx.fillStyle = C.free;
   ctx.fillRect(X(world.x0), Y(world.y1), (world.x1 - world.x0) * view.s, (world.y1 - world.y0) * view.s);
   const step = (world.x1 - world.x0) > 30 ? 5 : (world.x1 - world.x0) < 8 ? 0.5 : 1;
@@ -228,11 +243,16 @@ const ENVS = {
 };
 
 // ------------------------------------------------------------------ task state
+// Every task runs all the methods ticked in the panel on the same course and
+// draws them on top of each other in their own colour.
+const MC = ['#2563eb', '#dc2626', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#db2777', '#65a30d', '#a16207'];
 let task = 'path', tool = 'move';
 let sc = null;            // current scene (environment instance, edited in place)
 const keep = {};          // edited scenes per task:env
-const choice = {};        // chosen method / environment per task
-const method = () => +$('method').value;
+const choice = {};        // ticked methods, focused method and environment per task
+const sel = () => choice[task].sel;
+const focus = () => choice[task].focus;
+const colorOf = m => MC[m % MC.length];
 
 function syncMap() {
   W.map_reset(world.x0, world.y0, world.x1, world.y1);
@@ -247,6 +267,27 @@ function loadScene(fresh = false) {
   world = sc.world; fit(); syncMap();
   T().enter();
 }
+// results table: one row per ticked method
+function table(cols, rows) {
+  const s = $('stats'); s.classList.remove('mono');
+  s.innerHTML = `<table class="res"><tr><th></th>${cols.map(c => `<th>${c}</th>`).join('')}</tr>` +
+    rows.map(r => `<tr class="${r.m === focus() ? 'focus' : ''}" data-m="${r.m}"><td><span class="dot" style="background:${colorOf(r.m)}"></span></td>${r.cells.map(c => `<td>${c}</td>`).join('')}</tr>`).join('') + '</table>' +
+    (rows.note ? `<div class="note">${rows.note}</div>` : '');
+  s.querySelectorAll('tr[data-m]').forEach(tr => tr.onclick = () => setFocus(+tr.dataset.m));
+}
+const best = (vals, lower = true) => { const f = vals.filter(v => v !== null && isFinite(v)); return f.length ? (lower ? Math.min(...f) : Math.max(...f)) : null; };
+const fmt = (v, d, unit, b) => v === null || !isFinite(v) ? '—' : `${v === b ? '<b>' : ''}${v.toFixed(d)}${unit}${v === b ? '</b>' : ''}`;
+// short method names for the table
+const short = m => T().methods[m][2] || T().methods[m][0];
+
+// race: robots move along their paths at the same speed, restarting when all have finished
+const RACE_V = 5.0; // m/s of world distance at 1x
+function raceT(now, start, lengths, speed = 1) {
+  const longest = Math.max(1e-9, ...lengths);
+  const dur = longest / (RACE_V * speed) * 1000;
+  const t = (now - start) % (dur + 1500);
+  return Math.min(t, dur) / 1000 * RACE_V * speed; // metres driven so far
+}
 
 // ------------------------------------------------------------------ PATH task
 const pathT = {
@@ -254,161 +295,162 @@ const pathT = {
   methods: [
     ['Dijkstra', 'Uniform-cost search over the 8-connected grid: optimal, but expands everything closer than the goal.'],
     ['A*', 'Dijkstra guided by the admissible octile-distance heuristic: same optimal cost, far fewer expansions.'],
-    ['Weighted A*', 'A* with the heuristic inflated by w: faster, at most w times the optimal cost.'],
-    ['Greedy best-first', 'Expands whatever looks closest to the goal (w → ∞). Very fast, paths can be poor.'],
+    ['Weighted A*', 'A* with the heuristic inflated by w: faster, at most w times the optimal cost.', 'Weighted A*'],
+    ['Greedy best-first', 'Expands whatever looks closest to the goal (w → ∞). Very fast, paths can be poor.', 'Greedy'],
     ['Theta*', 'Any-angle A*: a node may take any ancestor in line of sight as parent, so paths are not tied to 45° moves.'],
     ['RRT', 'Rapidly-exploring random tree: grows towards random samples. Finds a path quickly; not optimal.'],
     ['RRT*', 'RRT with parent choice and rewiring: keeps shortening the path as iterations grow (asymptotically optimal).'],
     ['RRT-Connect', 'Two trees grown from start and goal that greedily try to connect. Very fast for single queries.'],
     ['PRM', 'Probabilistic roadmap: random free samples linked to nearby neighbours, then a graph search.'],
   ],
-  res: null, animStart: 0, animDur: 0,
+  defaults: [1, 4, 6, 7],
+  res: {}, animStart: 0, animDur: 0, raceStart: 0,
   enter() { this.syncUi(); this.plan(true); },
-  isGrid(a = method()) { return a < 5; },
+  isGrid(a) { return a < 5; },
   syncUi() {
-    const a = method(), g = this.isGrid(a);
-    document.querySelectorAll('.grid-only').forEach(e => e.classList.toggle('hidden', !g));
-    document.querySelectorAll('.samp-only').forEach(e => e.classList.toggle('hidden', g));
-    document.querySelectorAll('.w-only').forEach(e => e.classList.toggle('hidden', a !== 2));
+    const s = sel();
+    document.querySelectorAll('.grid-only').forEach(e => e.classList.toggle('hidden', !s.some(a => this.isGrid(a))));
+    document.querySelectorAll('.samp-only').forEach(e => e.classList.toggle('hidden', !s.some(a => !this.isGrid(a))));
+    document.querySelectorAll('.w-only').forEach(e => e.classList.toggle('hidden', !s.includes(2)));
   },
   run(a) {
     const t0 = performance.now();
     const ok = W.plan_point(a, sc.start.x, sc.start.y, sc.goal.x, sc.goal.y, +$('radius').value,
       +$('res').value, +$('iters').value, +$('seed').value, +$('wgt').value);
-    return { ok, a, ms: performance.now() - t0 };
+    return { ok, a, ms: performance.now() - t0, path: buf(0), cells: buf(1), edges: buf(2), st: buf(3), post: buf(4) };
   },
-  plan(animate = false) {
-    const r = this.run(method());
-    this.res = { ...r, path: buf(0), cells: buf(1), edges: buf(2), st: buf(3), post: buf(4) };
+  plan(animate = false, only = null) {
+    this.res = only ? this.res : {};
+    for (const a of only || sel()) this.res[a] = this.run(a);
     const speed = +$('anim').value;
-    this.animDur = animate && speed > 0 ? 3200 / speed : 0;
+    this.animDur = animate && speed > 0 ? 2400 / speed : 0;
     this.animStart = performance.now();
+    this.raceStart = this.animStart + this.animDur;
     this.stats();
   },
   stats() {
-    const r = this.res; if (!r) return;
-    const name = this.methods[r.a][0];
-    if (!r.ok) { stats(`${name}: no path ✗  (${r.ms.toFixed(1)} ms)\n${this.isGrid(r.a) ? 'goal unreachable for this robot radius' : 'try more iterations or another seed'}`); return; }
-    const [cost, n, nodes, post] = r.st;
-    stats(this.isGrid(r.a)
-      ? `${name}: ${cost.toFixed(2)} m\nexpanded ${n} cells · ${r.ms.toFixed(1)} ms\nline-of-sight pruned: ${post.toFixed(2)} m`
-      : `${name}: ${cost.toFixed(2)} m\n${r.a === 8 ? `${nodes} roadmap nodes` : `${n} iterations · ${nodes} nodes`} · ${r.ms.toFixed(1)} ms\nshortcut-smoothed: ${post.toFixed(2)} m`);
-  },
-  compare() {
-    const rows = ['method          length   work      time'];
-    for (let a = 0; a < this.methods.length; a++) {
-      const r = this.run(a), st = buf(3);
-      const work = this.isGrid(a) ? `${st[1]} exp` : `${st[2]} nodes`;
-      rows.push(`${this.methods[a][0].padEnd(16)}${r.ok ? (st[0].toFixed(2) + ' m').padStart(8) : '     — '} ${work.padStart(10)} ${(r.ms.toFixed(1) + ' ms').padStart(9)}`);
-    }
-    const cur = this.run(method());
-    this.res = { ...cur, path: buf(0), cells: buf(1), edges: buf(2), st: buf(3), post: buf(4) };
-    this.animDur = 0;
-    stats(rows.join('\n'), true);
+    const rows = sel().filter(a => this.res[a]).map(a => this.res[a]);
+    const len = rows.map(r => r.ok ? r.st[0] : null), post = rows.map(r => r.ok ? r.st[3] : null);
+    const bl = best(len), bp = best(post), bt = best(rows.map(r => r.ms));
+    const out = rows.map(r => ({
+      m: r.a, cells: [short(r.a), r.ok ? fmt(r.st[0], 2, ' m', bl) : '<span class="bad">no path</span>', r.ok ? fmt(r.st[3], 2, ' m', bp) : '—',
+        this.isGrid(r.a) ? `${r.st[1]} cells` : r.a === 8 ? `${r.st[2]} nodes` : `${r.st[1]} it`, fmt(r.ms, 1, ' ms', bt)],
+    }));
+    out.note = 'Smoothed = line-of-sight pruning (grid) or shortcutting (sampling). Click a row to show its search.';
+    table(['method', 'length', 'smoothed', 'work', 'time'], out);
   },
   draw(now) {
     clearCanvas(); drawObstacles(sc.obs, +$('radius').value);
-    const r = this.res;
-    if (r) {
-      const t = this.animDur ? Math.min(1, (now - this.animStart) / this.animDur) : 1;
-      const nc = r.cells.length / 2, shown = Math.floor(nc * t), cs = +$('res').value * view.s;
+    const f = this.res[focus()];
+    const t = this.animDur ? Math.min(1, (now - this.animStart) / this.animDur) : 1;
+    if (f) {
+      const nc = f.cells.length / 2, shown = Math.floor(nc * t), cs = +$('res').value * view.s;
       for (let i = 0; i < shown; i++) {
         const k = i / Math.max(1, nc);
-        ctx.fillStyle = `rgba(${253 - 40 * k | 0},${186 - 60 * k | 0},${116 + 40 * k | 0},0.55)`;
-        ctx.fillRect(X(r.cells[2 * i]) - cs / 2, Y(r.cells[2 * i + 1]) - cs / 2, cs, cs);
+        ctx.fillStyle = `rgba(${253 - 40 * k | 0},${186 - 60 * k | 0},${116 + 40 * k | 0},0.5)`;
+        ctx.fillRect(X(f.cells[2 * i]) - cs / 2, Y(f.cells[2 * i + 1]) - cs / 2, cs, cs);
       }
-      edges(r.edges, C.tree, Math.floor(r.edges.length / 4 * t));
-      if (t >= 1 && r.ok) {
-        polyline(r.post, 2, C.post, 2.5, [6, 5]);
-        polyline(r.path, 2, C.path, 3.5);
+      edges(f.edges, C.tree, Math.floor(f.edges.length / 4 * t));
+    }
+    if (t >= 1) {
+      const order = sel().filter(a => this.res[a]?.ok).sort((a, b) => (a === focus()) - (b === focus()));
+      for (const a of order) polyline(this.res[a].path, 2, colorOf(a), a === focus() ? 4 : 2.5, [], Infinity);
+      // race along the paths at equal speed
+      const lens = order.map(a => this.res[a].st[0]);
+      const d = raceT(now, this.raceStart, lens);
+      for (const a of order) {
+        const r = this.res[a], p = along(r.path, Math.min(1, d / r.st[0]));
+        robotDisc(p.x, p.y, p.th, Math.max(0.18, +$('radius').value), colorOf(a));
       }
     }
     marker(sc.start, C.start, 'S'); marker(sc.goal, C.goal, 'G');
   },
   handles() { return [sc.start, sc.goal]; },
   onDrag() {
-    const a = method();
-    if (a < 5 || ((a === 5 || a === 7) && +$('iters').value <= 4000)) this.plan(false); else this.res = null;
+    // grid planners follow the pointer; sampling planners run on release
+    const live = sel().filter(a => this.isGrid(a) || ((a === 5 || a === 7) && +$('iters').value <= 4000));
+    for (const a of sel()) if (!live.includes(a)) delete this.res[a];
+    this.plan(false, live);
   },
   onDrop() { this.plan(true); },
   onEdit() { this.plan(true); },
-  help: `<b>Drag S / G</b> to move start and goal; grid planners update live.<br><b>Box / Disc</b>: drag on the map to add an obstacle. <b>Erase</b>: click one.<br>The shaded band is the robot radius the planner keeps clear. <b>Compare all methods</b> runs every planner on the same map.`,
-  legend: [[C.path, 'planned path'], [C.post, 'pruned / shortcut path'], ['rgb(253,186,116)', 'expanded cells (grid search)'], ['rgb(148,163,184)', 'search tree / roadmap']],
+  onSelect() { this.syncUi(); this.plan(true); },
+  help: `Tick several methods to run them on the <b>same course</b>; their robots then race along the paths at equal speed.<br><b>Drag S / G</b> to move start and goal. <b>Box / Disc</b>: drag to add an obstacle, <b>Erase</b>: click one.<br>The shaded band is the robot radius the planners keep clear.`,
+  legend: [['rgb(253,186,116)', 'cells expanded by the focused method'], ['rgb(148,163,184)', 'tree / roadmap of the focused method']],
 };
 
 // ------------------------------------------------------------------ CAR task
 const carT = {
   label: 'Car parking',
   methods: [
-    ['Hybrid A* (forward only)', 'Lattice search over (x, y, heading) with arc motion primitives and Dubins shots to the goal. The car never reverses.'],
-    ['Hybrid A* + reversing', 'Hybrid A* that may also drive backwards, with Reeds-Shepp shots: needed for parallel parking and garages.'],
-    ['Dubins curve', 'Shortest forward path with a minimum turning radius (≤ 3 arcs / lines). Ignores obstacles: red ghosts collide.'],
-    ['Reeds-Shepp curve', 'Shortest path when the car may also reverse. Ignores obstacles: red ghosts collide.'],
+    ['Hybrid A* (forward only)', 'Lattice search over (x, y, heading) with arc motion primitives and Dubins shots to the goal. The car never reverses.', 'Hybrid A* fwd'],
+    ['Hybrid A* + reversing', 'Hybrid A* that may also drive backwards, with Reeds-Shepp shots: needed for parallel parking and garages.', 'Hybrid A* +rev'],
+    ['Dubins curve', 'Shortest forward path with a minimum turning radius (≤ 3 arcs / lines). Ignores obstacles: ghosts mark collisions.', 'Dubins'],
+    ['Reeds-Shepp curve', 'Shortest path when the car may also reverse. Ignores obstacles: ghosts mark collisions.', 'Reeds-Shepp'],
   ],
-  res: null, t0: 0, explDur: 900, driveDur: 0,
+  defaults: [0, 1, 3],
+  res: {}, t0: 0, explDur: 900,
   enter() { this.plan(); },
   run(m) {
     const t0 = performance.now();
     const ok = W.plan_car(m, sc.start.x, sc.start.y, sc.start.th, sc.goal.x, sc.goal.y, sc.goal.th, +$('turnR').value, sc.res || 0.4);
-    return { ok, m, ms: performance.now() - t0 };
+    return { ok, m, ms: performance.now() - t0, poses: buf(0), expl: buf(1), hits: buf(2), st: buf(3) };
   },
-  plan() {
-    const r = this.run(method());
-    this.res = { ...r, poses: buf(0), expl: buf(1), hits: buf(2), st: buf(3) };
+  plan(only = null) {
+    this.res = only ? this.res : {};
+    for (const m of only || sel()) this.res[m] = this.run(m);
     this.t0 = performance.now();
-    this.explDur = r.m < 2 ? 900 : 0;
-    this.driveDur = r.ok ? Math.max(2500, this.res.st[0] * 260) : 0;
-    const name = this.methods[r.m][0];
-    if (r.ok) {
-      const [len, n, cusps, hits] = this.res.st;
-      stats(`${name}: ${len.toFixed(1)} m, ${cusps} direction change${cusps === 1 ? '' : 's'}\n` +
-        (r.m < 2 ? `expanded ${n} nodes · ${r.ms.toFixed(0)} ms` : hits ? `✗ collides at ${hits} sampled poses (curves ignore obstacles)` : `collision-free ✓ · ${r.ms.toFixed(1)} ms`));
-    } else {
-      const free = W.car_free(sc.start.x, sc.start.y, sc.start.th) && W.car_free(sc.goal.x, sc.goal.y, sc.goal.th);
-      stats(!free ? `start or goal pose is in collision ✗` : `${name}: no path found ✗ (${r.ms.toFixed(0)} ms)\n${r.m === 0 ? 'try "Hybrid A* + reversing" or a smaller turn radius' : 'try a smaller turn radius'}`);
-    }
+    this.explDur = this.res[focus()] && focus() < 2 ? 900 : 0;
+    this.stats();
   },
-  compare() {
-    const rows = ['method                    length  cusps   time'];
-    for (let m = 0; m < this.methods.length; m++) {
-      const r = this.run(m), st = buf(3);
-      const note = !r.ok ? '     no path' : `${(st[0].toFixed(1) + ' m').padStart(7)} ${String(st[2]).padStart(5)} ${(r.ms.toFixed(0) + ' ms').padStart(7)}${st[3] ? ' (hits)' : ''}`;
-      rows.push(this.methods[m][0].padEnd(25) + note);
-    }
-    stats(rows.join('\n'), true);
-    const r = this.run(method());
-    this.res = { ...r, poses: buf(0), expl: buf(1), hits: buf(2), st: buf(3) };
+  stats() {
+    const rows = sel().filter(m => this.res[m]).map(m => this.res[m]);
+    const ok = r => r.ok && !r.st[3];
+    const bl = best(rows.map(r => ok(r) ? r.st[0] : null)), bc = best(rows.map(r => ok(r) ? r.st[2] : null));
+    const free = W.car_free(sc.start.x, sc.start.y, sc.start.th) && W.car_free(sc.goal.x, sc.goal.y, sc.goal.th);
+    const out = rows.map(r => ({
+      m: r.m, cells: [short(r.m),
+        !r.ok ? '<span class="bad">no path</span>' : r.st[3] ? `<span class="bad">${r.st[0].toFixed(1)} m ✗</span>` : fmt(r.st[0], 1, ' m', bl),
+        r.ok ? fmt(r.st[2], 0, '', bc) : '—', r.ok ? (r.st[3] ? '<span class="bad">hits ✗</span>' : '✓') : '—', `${r.ms.toFixed(0)} ms`],
+    }));
+    out.note = !free ? '<span class="bad">start or goal pose is in collision</span>' : 'Cusps = changes of driving direction. Curves ignore obstacles; Hybrid A* plans around them.';
+    table(['method', 'length', 'cusps', 'free', 'time'], out);
   },
   replay() { this.t0 = performance.now() - this.explDur; },
-  poseAt(i) { const p = this.res.poses; return { x: p[4 * i], y: p[4 * i + 1], th: p[4 * i + 2], d: p[4 * i + 3] }; },
   draw(now) {
     clearCanvas(); drawObstacles(sc.obs);
-    const r = this.res;
-    for (const [p, c] of [[sc.start, C.start], [sc.goal, C.goal]]) car(p, W.car_free(p.x, p.y, p.th) ? c : '#888', 0.35);
-    if (r) {
-      const te = this.explDur ? Math.min(1, (now - this.t0) / this.explDur) : 1;
-      const ne = r.expl.length / 2, show = Math.floor(ne * te);
+    for (const [p, c] of [[sc.start, C.start], [sc.goal, C.goal]]) car(p, W.car_free(p.x, p.y, p.th) ? c : '#888', 0.3);
+    const f = this.res[focus()];
+    const te = this.explDur ? Math.min(1, (now - this.t0) / this.explDur) : 1;
+    if (f) {
+      const ne = f.expl.length / 2, show = Math.floor(ne * te);
       ctx.fillStyle = 'rgba(234,140,60,0.35)';
-      for (let i = 0; i < show; i++) ctx.fillRect(X(r.expl[2 * i]) - 1.5, Y(r.expl[2 * i + 1]) - 1.5, 3, 3);
-      if (r.ok && te >= 1) {
-        const n = r.poses.length / 4;
-        for (let i = 1; i < n; i++) {
-          const a = this.poseAt(i - 1), b = this.poseAt(i);
-          ctx.strokeStyle = b.d < 0 ? C.rev : C.path; ctx.lineWidth = 3; ctx.lineCap = 'round';
-          ctx.beginPath(); ctx.moveTo(X(a.x), Y(a.y)); ctx.lineTo(X(b.x), Y(b.y)); ctx.stroke();
-        }
-        for (let i = 0; i < r.hits.length; i += 9) car({ x: r.hits[i], y: r.hits[i + 1], th: r.hits[i + 2] }, C.hit, 0.18);
-        let acc = 0;
-        for (let i = 1; i < n; i++) {
-          const a = this.poseAt(i - 1), b = this.poseAt(i); acc += hypot(b.x - a.x, b.y - a.y);
-          if (acc > 3.5) { acc = 0; car(b, b.d < 0 ? C.rev : C.path, 0.1); }
-        }
-        const td = (now - this.t0 - this.explDur) / this.driveDur;
-        const k = Math.min(n - 1, Math.max(0, Math.floor(Math.min(1, td) * (n - 1))));
-        const p = this.poseAt(k);
-        car(p, p.d < 0 ? C.rev : C.path, 1);
-      }
+      for (let i = 0; i < show; i++) ctx.fillRect(X(f.expl[2 * i]) - 1.5, Y(f.expl[2 * i + 1]) - 1.5, 3, 3);
+      for (let i = 0; i < f.hits.length; i += 9) car({ x: f.hits[i], y: f.hits[i + 1], th: f.hits[i + 2] }, colorOf(focus()), 0.15);
     }
+    if (te < 1) { this.handlesDraw(); return; }
+    const order = sel().filter(m => this.res[m]?.ok).sort((a, b) => (a === focus()) - (b === focus()));
+    for (const m of order) {
+      const p = this.res[m].poses, n = p.length / 4;
+      ctx.lineWidth = m === focus() ? 4 : 2.5; ctx.lineCap = 'round'; ctx.strokeStyle = colorOf(m);
+      for (let i = 1; i < n; i++) {
+        ctx.setLineDash(p[4 * i + 3] < 0 ? [5, 5] : []);
+        ctx.beginPath(); ctx.moveTo(X(p[4 * i - 4]), Y(p[4 * i - 3])); ctx.lineTo(X(p[4 * i]), Y(p[4 * i + 1])); ctx.stroke();
+      }
+      ctx.setLineDash([]);
+    }
+    const d = raceT(now, this.t0 + this.explDur, order.map(m => this.res[m].st[0]), 1.5);
+    for (const m of order) {
+      const r = this.res[m], p = r.poses, n = p.length / 4;
+      // pose at arc length d
+      let acc = 0, k = 0;
+      for (k = 1; k < n && acc < d; k++) acc += hypot(p[4 * k] - p[4 * k - 4], p[4 * k + 1] - p[4 * k - 3]);
+      k = Math.min(n - 1, k - 1);
+      car({ x: p[4 * k], y: p[4 * k + 1], th: p[4 * k + 2] }, colorOf(m), m === focus() ? 0.95 : 0.7);
+    }
+    this.handlesDraw();
+  },
+  handlesDraw() {
     for (const [p, c, l] of [[sc.start, C.start, 'S'], [sc.goal, C.goal, 'G']]) {
       const h = this.knob(p);
       ctx.strokeStyle = c; ctx.lineWidth = 2; ctx.setLineDash([3, 3]);
@@ -419,33 +461,41 @@ const carT = {
   },
   knob(p) { const L = Math.max(5.0, 60 / view.s); return { x: p.x + L * Math.cos(p.th), y: p.y + L * Math.sin(p.th), rot: p }; },
   handles() { return [sc.start, sc.goal, this.knob(sc.start), this.knob(sc.goal)]; },
-  onDrag() { if (method() >= 2) this.plan(); else { this.res = null; stats('release to plan…'); } },
+  onDrag() {
+    // the curves are instant; Hybrid A* runs on release
+    for (const m of sel()) if (m < 2) delete this.res[m];
+    this.plan(sel().filter(m => m >= 2));
+  },
   onDrop() { this.plan(); },
   onEdit() { this.plan(); },
-  help: `<b>Drag S / G</b> to move the car, <b>drag the white knob</b> to turn it. Grey = pose in collision.<br>Orange dots: poses Hybrid A* explored. <span style="color:#dc2626">Red</span> segments are driven in reverse.`,
-  legend: [[C.path, 'forward'], [C.rev, 'reverse / collision'], ['rgb(234,140,60)', 'explored primitives']],
+  onSelect() { this.plan(); },
+  help: `Tick several methods to plan the <b>same manoeuvre</b>; the cars then drive their paths side by side. Dashed = reversing.<br><b>Drag S / G</b> to move the car, <b>drag the white knob</b> to turn it. Grey = pose in collision. Orange dots: poses the focused Hybrid A* explored.`,
+  legend: [['rgb(234,140,60)', 'explored by the focused method'], ['#888', 'start / goal in collision']],
 };
 
 // ------------------------------------------------------------------ LOCAL task (DWA)
 const localT = {
   label: 'DWA + people',
   methods: [
-    ['DWA straight to the goal', 'Dynamic Window Approach only: samples (v, ω) reachable within one control period, rolls each out for 2 s and scores heading, clearance, speed and goal distance. Purely reactive: it can get stuck in dead ends.'],
-    ['A* global + DWA local', 'A* plans a global path on the static map; DWA tracks a carrot 1.5 m ahead on it and dodges people. Escapes traps that pure DWA cannot.'],
+    ['DWA straight to the goal', 'Dynamic Window Approach only: samples (v, ω) reachable within one control period, rolls each out for 2 s and scores heading, clearance, speed and goal distance. Purely reactive: it can get stuck in dead ends.', 'DWA only'],
+    ['A* global + DWA local', 'A* plans a global path on the static map; DWA tracks a carrot 1.5 m ahead on it and dodges people. Escapes traps that pure DWA cannot.', 'A* + DWA'],
   ],
-  paused: false, last: null, status: 0,
+  defaults: [0, 1],
+  paused: false, robots: [], people: [],
   enter() {
     if (sc.people !== undefined && !this.touchedPeople) { $('people').value = sc.people; $('people').dispatchEvent(new Event('input')); }
     this.reset();
   },
-  setGoal(keepTrail = false) { W.dwa_set_goal(sc.goal.x, sc.goal.y, method(), keepTrail ? 1 : 0); },
   reset() {
-    W.dwa_init(sc.start.x, sc.start.y, sc.start.th);
-    this.setGoal();
-    this.people();
-    this.step();
+    W.dwa_clear_robots();
+    this.ids = sel().slice();
+    for (const m of this.ids) W.dwa_add_robot(sc.start.x, sc.start.y, sc.start.th, m);
+    this.track = this.ids.map(() => ({ t: 0, dist: 0, arrived: null, still: 0, last: null }));
+    W.dwa_set_goal(sc.goal.x, sc.goal.y, 0);
+    this.spawnPeople();
+    this.read();
   },
-  people() {
+  spawnPeople() {
     W.dwa_clear_movers();
     seedRng = (Math.random() * 1e6) | 0;
     const n = +$('people').value;
@@ -456,80 +506,111 @@ const localT = {
       W.dwa_add_mover(x, y, v * Math.cos(a), v * Math.sin(a), 0.3); i++;
     }
   },
+  read() {
+    this.robots = this.ids.map((m, i) => {
+      const status = W.dwa_get(i);
+      return { m, status, st: buf(0), roll: buf(1), trail: buf(3), global: buf(4) };
+    });
+    W.dwa_people(); this.people = buf(2);
+  },
   step() {
-    this.status = W.dwa_step();
-    const v = buf(0)[3];
-    this.still = this.status === 0 || this.status === 3 ? (Math.abs(v) < 0.02 ? (this.still || 0) + 1 : 0) : 0;
-    this.last = { robot: buf(0), roll: buf(1), people: buf(2), trail: buf(3), global: buf(4) };
+    W.dwa_step();
+    this.read();
+    this.robots.forEach((r, i) => {
+      const k = this.track[i], v = r.st[3];
+      if (r.status === 1) { if (k.arrived === null && k.t > 0) k.arrived = k.t; return; }
+      k.t += 0.1; k.dist += Math.abs(v) * 0.1;
+      k.still = Math.abs(v) < 0.02 ? k.still + 1 : 0;
+    });
   },
   draw() {
     if (!this.paused) for (let i = 0; i < +$('dwaSpeed').value; i++) this.step();
     clearCanvas(); drawObstacles(sc.obs, 0.3);
-    const L = this.last; if (!L) return;
-    const [x, y, th, v, w, gx, gy, clr, cx, cy] = L.robot;
-    polyline(L.global, 2, C.global, 3, [8, 6]);
-    polyline(L.trail, 2, 'rgba(37,99,235,0.6)', 2);
-    for (let i = 0; i < L.people.length; i += 3) disc(L.people[i], L.people[i + 1], L.people[i + 2], C.people, '#fff', 1.5);
-    polyline(L.roll, 2, C.roll, 2.5, [4, 4]);
-    marker({ x: gx, y: gy }, C.goal, 'G');
-    if (method() === 1 && L.global.length) disc(cx, cy, 0.08, C.roll);
-    robotDisc(x, y, th, 0.3, C.path);
-    const s = this.still > 30 ? 'stuck in a local minimum ✗ — try "A* global + DWA local"' : ['driving', 'arrived ✓ — click the map for a new goal', 'blocked: no safe command ✗', 'no global path; driving straight'][this.status];
-    stats(`${s}\nv = ${v.toFixed(2)} m/s · ω = ${w.toFixed(2)} rad/s\nclearance ${Math.max(0, clr).toFixed(2)} m`);
+    const rs = this.robots.slice().sort((a, b) => (a.m === focus()) - (b.m === focus()));
+    for (const r of rs) {
+      const c = colorOf(r.m);
+      polyline(r.global, 2, c + '55', 3, [8, 6]);
+      polyline(r.trail, 2, c + 'aa', 2);
+    }
+    for (let i = 0; i < this.people.length; i += 3) disc(this.people[i], this.people[i + 1], this.people[i + 2], C.people, '#fff', 1.5);
+    marker(sc.goal, C.goal, 'G');
+    for (const r of rs) {
+      const [x, y, th, , , , , , cx, cy] = r.st, c = colorOf(r.m);
+      if (r.m === focus()) { polyline(r.roll, 2, c, 2.5, [4, 4]); if (r.global.length) disc(cx, cy, 0.08, c); }
+      robotDisc(x, y, th, 0.3, c);
+    }
+    this.stats();
+  },
+  stats() {
+    const names = ['driving', 'arrived ✓', 'blocked ✗', 'no global path'];
+    const times = this.track.map(k => k.arrived);
+    const bt = best(times);
+    const out = this.robots.map((r, i) => {
+      const k = this.track[i];
+      const st = k.still > 30 && r.status !== 1 ? '<span class="bad">stuck ✗</span>' : r.status === 1 && k.t > 0 ? names[1] : r.status === 1 ? 'idle' : names[r.status];
+      return { m: r.m, cells: [short(r.m), st, k.arrived !== null ? fmt(k.arrived, 1, ' s', bt) : `${k.t.toFixed(1)} s…`, `${k.dist.toFixed(1)} m`, `${Math.max(0, r.st[7]).toFixed(2)} m`] };
+    });
+    out.note = 'Both robots share the same people but not each other. <b>Click</b> the map for a new goal.';
+    // update at most ~6 times a second to keep the table readable
+    const now = performance.now();
+    if (now - (this.lastTable || 0) > 160) { table(['method', 'state', 'time', 'driven', 'gap'], out); this.lastTable = now; }
   },
   handles() { return []; },
-  onClick(p) { sc.goal = { x: p.x, y: p.y }; this.setGoal(); },
-  onEdit() { this.setGoal(true); },
-  onMethod() { this.reset(); },
-  help: `<b>Click</b> the map to send the robot somewhere. Orange discs walk at constant velocity; DWA checks every rollout step against their predicted positions.<br>Try the <b>Bug trap</b> with both methods. Obstacles drawn while it drives trigger a replan.`,
-  legend: [[C.path, 'robot & trail'], [C.roll, 'chosen rollout (2 s) / carrot'], [C.global, 'global A* path'], [C.people, 'people']],
+  onClick(p) {
+    sc.goal = { x: p.x, y: p.y };
+    W.dwa_set_goal(p.x, p.y, 0);
+    this.track = this.ids.map(() => ({ t: 0, dist: 0, arrived: null, still: 0 }));
+  },
+  onEdit() { W.dwa_set_goal(sc.goal.x, sc.goal.y, 1); },
+  onSelect() { this.reset(); },
+  help: `Each ticked method drives its own robot from the same start through the <b>same crowd</b> (robots ignore each other). Try the <b>Bug trap</b>.<br><b>Click</b> the map to set a new goal for all robots. Dashed lines: the focused robot's 2 s rollout and the A* paths.`,
+  legend: [[C.people, 'people (constant velocity, bounce off walls)']],
 };
 
 // ------------------------------------------------------------------ MULTI task
+// One crowd simulation per ticked method, side by side on the same scenario.
 const multiT = {
   label: 'Multi-robot',
   methods: [
-    ['RVO (decentralised)', 'Each robot picks, from a fan of candidate velocities, the one closest to its preferred velocity while avoiding the reciprocal velocity obstacle of each neighbour. No shared plan; reactive.'],
-    ['Prioritized A* (centralised)', 'Robots are planned one after another with space-time A* on a 0.4 m grid; each plan reserves its cells and edges so later robots wait or detour. Collision-free on the grid by construction.'],
+    ['RVO (decentralised)', 'Each robot picks, from a fan of candidate velocities, the one closest to its preferred velocity while avoiding the reciprocal velocity obstacle of each neighbour. No shared plan; reactive.', 'RVO'],
+    ['Prioritized A* (centralised)', 'Robots are planned one after another with space-time A* on a 0.4 m grid; each plan reserves its cells and edges so later robots wait or detour. Collision-free on the grid by construction. Random priority orders are tried if the first fails.', 'Prioritized A*'],
   ],
-  paused: false, ag: null, minGap: Infinity, trails: [], done: 0, t: 0,
-  plans: null, T: 0, k: 0, sg: null,
-  enter() { this.restart(); },
+  defaults: [0, 1],
+  paused: false, sims: {},
+  panels() { return sel().length; },
+  enter() { fit(); this.restart(); },
   restart(newSeed = true) {
     if (newSeed || !this.seed) this.seed = (Math.random() * 1e6) | 0;
     W.crowd_scenario(+$('crowdN').value, +$('crowdScen').value, this.seed);
-    this.sg = buf(0);
-    this.trails = []; this.minGap = Infinity; this.t = 0; this.done = 0;
-    this.start(this.sg);
+    const sg = buf(0);
+    this.start(Object.fromEntries(sel().map(m => [m, sg])), true);
   },
-  start(sg) {
-    const n = sg.length / 4;
-    if (method() === 0) {
-      this.failed = false; setInput(sg); W.crowd_init(n); this.plans = null; this.step(0);
-    } else {
-      setInput(sg);
-      const t0 = performance.now();
-      const ok = W.prio_plan(n, 0.4, 8);
-      this.attempts = buf(3)[0];
-      this.ms = performance.now() - t0;
-      if (!ok) { this.plans = null; this.ag = this.fromSg(sg); this.failed = true; return; }
-      this.failed = false;
-      const b = buf(0); this.T = b[0]; this.plans = b.slice(1); this.k = 0; this.n = n;
-      this.ag = this.prioAgents(0);
+  // sgs: method -> start/goal list; fresh clears every sim first
+  start(sgs, fresh) {
+    if (fresh) this.sims = {};
+    for (const [mk, sg] of Object.entries(sgs)) {
+      const m = +mk;
+      const s = { m, trails: [], minGap: Infinity, t: 0, done: 0, ag: null, sg };
+      const n = sg.length / 4;
+      if (m === 0) { setInput(sg); W.crowd_init(n); s.ag = this.rvoRead(); }
+      else {
+        setInput(sg);
+        const t0 = performance.now(), ok = W.prio_plan(n, 0.4, 8);
+        s.ms = performance.now() - t0; s.attempts = buf(3)[0];
+        if (ok) { const b = buf(0); s.T = b[0]; s.plans = b.slice(1); s.k = 0; s.n = n; s.ag = this.prioAgents(s, 0); }
+        else { s.failed = true; s.ag = []; for (let i = 0; i < sg.length; i += 4) s.ag.push(sg[i], sg[i + 1], 0, 0, sg[i + 2], sg[i + 3], 0.3); }
+      }
+      this.sims[m] = s;
     }
   },
-  fromSg(sg) { const a = []; for (let i = 0; i < sg.length; i += 4) a.push(sg[i], sg[i + 1], 0, 0, sg[i + 2], sg[i + 3], 0.3); return a; },
-  prioPos(i, k) {
-    const T = this.T, k0 = Math.min(T - 1, Math.floor(k)), k1 = Math.min(T - 1, k0 + 1), u = k - Math.floor(k);
-    const o = i * T * 2;
-    return { x: lerp(this.plans[o + 2 * k0], this.plans[o + 2 * k1], u), y: lerp(this.plans[o + 2 * k0 + 1], this.plans[o + 2 * k1 + 1], u),
-      vx: this.plans[o + 2 * k1] - this.plans[o + 2 * k0], vy: this.plans[o + 2 * k1 + 1] - this.plans[o + 2 * k0 + 1] };
-  },
-  prioAgents(k) {
-    const a = [];
-    for (let i = 0; i < this.n; i++) {
-      const p = this.prioPos(i, k), o = i * this.T * 2 + 2 * (this.T - 1);
-      a.push(p.x, p.y, p.vx * 2, p.vy * 2, this.plans[o], this.plans[o + 1], 0.3);
+  rvoRead(k = 0) { const done = W.crowd_step(k); const ag = buf(0); this.rvoGap = buf(3)[0]; this.rvoDone = done; return ag; },
+  prioAgents(s, k) {
+    const a = [], T = s.T, k0 = Math.min(T - 1, Math.floor(k)), k1 = Math.min(T - 1, k0 + 1), u = k - Math.floor(k);
+    for (let i = 0; i < s.n; i++) {
+      const o = i * T * 2;
+      const x = lerp(s.plans[o + 2 * k0], s.plans[o + 2 * k1], u), y = lerp(s.plans[o + 2 * k0 + 1], s.plans[o + 2 * k1 + 1], u);
+      const vx = (s.plans[o + 2 * k1] - s.plans[o + 2 * k0]) / 0.4, vy = (s.plans[o + 2 * k1 + 1] - s.plans[o + 2 * k0 + 1]) / 0.4;
+      a.push(x, y, vx, vy, s.plans[o + 2 * (T - 1)], s.plans[o + 2 * (T - 1) + 1], 0.3);
     }
     return a;
   },
@@ -539,119 +620,150 @@ const multiT = {
     return g;
   },
   step(k) {
-    if (this.plans) {
-      this.k = Math.min(this.T - 1, this.k + k * 0.05 / 0.4); // one 0.4 m cell per 0.4 s
-      this.ag = this.prioAgents(this.k);
-      this.done = this.k >= this.T - 1 ? 1 : 0;
-      if (k) { this.t += k * 0.05; this.minGap = Math.min(this.minGap, this.gapOf(this.ag)); }
-    } else if (method() === 0) {
-      this.done = W.crowd_step(k); this.ag = buf(0);
-      if (k) { this.minGap = Math.min(this.minGap, buf(3)[0]); this.t += k * 0.05; }
-    } else return;
-    const n = this.ag.length / 7;
-    for (let i = 0; i < n; i++) {
-      (this.trails[i] ||= []).push(this.ag[7 * i], this.ag[7 * i + 1]);
-      if (this.trails[i].length > 300) this.trails[i].splice(0, 2);
+    for (const s of Object.values(this.sims)) {
+      if (s.done || s.failed) continue;
+      if (s.m === 0) { s.ag = this.rvoRead(k); s.minGap = Math.min(s.minGap, this.rvoGap); s.done = this.rvoDone; }
+      else { s.k = Math.min(s.T - 1, s.k + k * 0.05 / 0.4); s.ag = this.prioAgents(s, s.k); s.done = s.k >= s.T - 1 ? 1 : 0; s.minGap = Math.min(s.minGap, this.gapOf(s.ag)); }
+      s.t += k * 0.05;
+      const n = s.ag.length / 7;
+      for (let i = 0; i < n; i++) {
+        (s.trails[i] ||= []).push(s.ag[7 * i], s.ag[7 * i + 1]);
+        if (s.trails[i].length > 300) s.trails[i].splice(0, 2);
+      }
     }
   },
   draw() {
-    if (!this.paused && !this.done) this.step(+$('crowdSpeed').value);
-    clearCanvas(); drawObstacles(sc.obs);
-    const a = this.ag; if (!a) return;
-    const n = a.length / 7;
-    if (this.plans) for (let i = 0; i < n; i++) {
-      const pts = this.plans.slice(i * this.T * 2, (i + 1) * this.T * 2);
-      polyline(pts, 2, `hsla(${(360 * i / n) | 0},70%,50%,0.18)`, 1.5, [3, 4]);
-    }
-    for (let i = 0; i < n; i++) {
-      const hue = (360 * i / n) | 0, o = 7 * i;
-      polyline(this.trails[i] || [], 2, `hsla(${hue},70%,50%,0.35)`, 2);
-      ctx.strokeStyle = `hsla(${hue},70%,45%,0.8)`; ctx.lineWidth = 1.5; ctx.beginPath();
-      ctx.moveTo(X(a[o + 4]) - 4, Y(a[o + 5]) - 4); ctx.lineTo(X(a[o + 4]) + 4, Y(a[o + 5]) + 4);
-      ctx.moveTo(X(a[o + 4]) + 4, Y(a[o + 5]) - 4); ctx.lineTo(X(a[o + 4]) - 4, Y(a[o + 5]) + 4); ctx.stroke();
-    }
-    for (let i = 0; i < n; i++) {
-      const hue = (360 * i / n) | 0, o = 7 * i;
-      disc(a[o], a[o + 1], 0.3, `hsl(${hue},70%,50%)`, '#fff', 1.5);
-      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath();
-      ctx.moveTo(X(a[o]), Y(a[o + 1])); ctx.lineTo(X(a[o] + a[o + 2] * 0.3), Y(a[o + 1] + a[o + 3] * 0.3)); ctx.stroke();
-    }
-    if (this.failed) { stats(`Prioritized A*: no plan ✗ (${this.attempts} priority orders tried)\nsome robot is boxed in by higher-priority reservations`); return; }
-    const extra = this.plans ? `\nplanned in ${this.ms.toFixed(0)} ms · makespan ${this.T - 1} steps${this.attempts > 1 ? ` · priority order #${this.attempts}` : ''}` : '';
-    stats(`${n} robots · t = ${this.t.toFixed(1)} s ${this.done ? '· all arrived ✓' : ''}\nsmallest gap so far: ${isFinite(this.minGap) ? this.minGap.toFixed(3) + ' m' : '—'}${this.minGap < -1e-6 ? ' (contact!)' : ''}${extra}`);
+    if (!this.paused) this.step(+$('crowdSpeed').value);
+    clearCanvas();
+    sel().forEach((m, pi) => {
+      view = panels[pi] || panels[0];
+      clearCanvas(false); drawObstacles(sc.obs);
+      const s = this.sims[m]; if (!s) return;
+      ctx.fillStyle = colorOf(m); ctx.font = 'bold 13px system-ui'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+      if (panels.length > 1) ctx.fillText(this.methods[m][0], view.px + 16, view.py + 6);
+      const a = s.ag, n = a.length / 7;
+      if (s.plans) for (let i = 0; i < n; i++) polyline(s.plans.slice(i * s.T * 2, (i + 1) * s.T * 2), 2, `hsla(${(360 * i / n) | 0},70%,50%,0.18)`, 1.5, [3, 4]);
+      for (let i = 0; i < n; i++) {
+        const hue = (360 * i / n) | 0, o = 7 * i;
+        polyline(s.trails[i] || [], 2, `hsla(${hue},70%,50%,0.35)`, 2);
+        ctx.strokeStyle = `hsla(${hue},70%,45%,0.8)`; ctx.lineWidth = 1.5; ctx.beginPath();
+        ctx.moveTo(X(a[o + 4]) - 4, Y(a[o + 5]) - 4); ctx.lineTo(X(a[o + 4]) + 4, Y(a[o + 5]) + 4);
+        ctx.moveTo(X(a[o + 4]) + 4, Y(a[o + 5]) - 4); ctx.lineTo(X(a[o + 4]) - 4, Y(a[o + 5]) + 4); ctx.stroke();
+      }
+      for (let i = 0; i < n; i++) {
+        const hue = (360 * i / n) | 0, o = 7 * i;
+        disc(a[o], a[o + 1], 0.3, `hsl(${hue},70%,50%)`, '#fff', 1.5);
+        ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath();
+        ctx.moveTo(X(a[o]), Y(a[o + 1])); ctx.lineTo(X(a[o] + a[o + 2] * 0.3), Y(a[o + 1] + a[o + 3] * 0.3)); ctx.stroke();
+      }
+      if (s.failed) {
+        ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.fillRect(X(world.x0), Y(world.y1), (world.x1 - world.x0) * view.s, (world.y1 - world.y0) * view.s);
+        ctx.fillStyle = '#dc2626'; ctx.font = 'bold 15px system-ui'; ctx.textAlign = 'center';
+        ctx.fillText(`no plan (${s.attempts} priority orders tried)`, X((world.x0 + world.x1) / 2), Y((world.y0 + world.y1) / 2));
+      }
+    });
+    view = panels[0];
+    this.stats();
+  },
+  stats() {
+    const now = performance.now();
+    if (now - (this.lastTable || 0) < 160) return;
+    this.lastTable = now;
+    const ss = sel().map(m => this.sims[m]).filter(Boolean);
+    const bt = best(ss.map(s => s.done ? s.t : null)), bg = best(ss.map(s => s.failed ? null : s.minGap), false);
+    const out = ss.map(s => ({
+      m: s.m, cells: [short(s.m), s.failed ? '<span class="bad">no plan</span>' : s.done ? fmt(s.t, 1, ' s', bt) : `${s.t.toFixed(1)} s…`,
+        s.failed || !isFinite(s.minGap) ? '—' : s.minGap < -1e-6 ? `<span class="bad">${s.minGap.toFixed(2)} m</span>` : fmt(s.minGap, 2, ' m', bg),
+        s.m === 1 ? (s.failed ? '' : `${s.ms.toFixed(0)} ms${s.attempts > 1 ? ` (#${s.attempts})` : ''}`) : '—'],
+    }));
+    out.note = 'Time = until everyone has arrived. Min gap &lt; 0 means two robots touched. Plan = centralised planning time (#n: priority order tried). <b>Click</b> to gather all robots.';
+    table(['method', 'time', 'min gap', 'plan'], out);
   },
   handles() { return []; },
   onClick(p) {
-    const a = this.ag; if (!a) return;
-    const n = a.length / 7;
-    if (method() === 0 && !this.plans) { W.crowd_gather(p.x, p.y); this.done = 0; return; }
-    const pos = []; for (let i = 0; i < n; i++) pos.push(a[7 * i], a[7 * i + 1]);
-    setInput(pos); W.gather_goals(n, p.x, p.y);
-    const g = buf(0), sg = [];
-    for (let i = 0; i < n; i++) sg.push(pos[2 * i], pos[2 * i + 1], g[2 * i], g[2 * i + 1]);
-    this.t = 0; this.minGap = Infinity; this.done = 0;
-    this.start(sg);
+    // same new goals for every method, starting from where the first sim's robots are
+    const s0 = this.sims[sel()[0]]; if (!s0) return;
+    const n = s0.ag.length / 7;
+    const goalsFor = s => {
+      const pos = []; for (let i = 0; i < n; i++) pos.push(s.ag[7 * i], s.ag[7 * i + 1]);
+      setInput(pos); W.gather_goals(n, p.x, p.y);
+      const g = buf(0), sg = [];
+      for (let i = 0; i < n; i++) sg.push(pos[2 * i], pos[2 * i + 1], g[2 * i], g[2 * i + 1]);
+      return sg;
+    };
+    // each method continues from its own robots' positions
+    const next = {}, trails = {};
+    for (const m of sel()) if (this.sims[m]) { next[m] = goalsFor(this.sims[m]); trails[m] = this.sims[m].trails; }
+    this.start(next, false);
+    for (const m in trails) this.sims[m].trails = trails[m];
   },
-  onEdit() { if (method() === 1) this.restart(false); },
-  onMethod() { this.restart(false); },
-  help: `<b>Click</b> the map to call every robot to that spot (prioritized A* replans from where they are).<br>Change the scenario, robot count and environment, and compare how the decentralised and centralised methods behave in the <b>Doorway</b>.`,
-  legend: [['hsl(200,70%,50%)', 'robot (white line = velocity)'], ['hsla(200,70%,50%,0.4)', 'trail; × = goal; dashed = plan']],
+  onEdit() { this.restart(false); },
+  onSelect() { fit(); this.restart(false); },
+  help: `Each ticked method runs its own crowd on the <b>same scenario</b>, side by side. Try the <b>Doorway</b>.<br><b>Click</b> a map to call every robot to that spot. Robot colours mark the same robot in both panels; × = goal, dashed = planned path.`,
+  legend: [['hsl(200,70%,50%)', 'robot (white line = velocity)'], ['hsla(200,70%,50%,0.4)', 'trail']],
 };
 
 // ------------------------------------------------------------------ CLEAN task (coverage, patrol)
 const cleanT = {
   label: 'Cleaning & patrol',
   methods: [
-    ['Boustrophedon coverage', 'Back-and-forth sweeps spaced one tool width apart over all reachable free space, linked by A* transfers (cleaning, mowing, inspection).'],
-    ['Patrol: nearest neighbour + 2-opt', 'Orders the waypoints by nearest neighbour, then improves the tour with 2-opt swaps over A* path costs.'],
-    ['Patrol: visit in click order', 'Baseline: visits the waypoints in the order they were placed, A* between each pair.'],
+    ['Boustrophedon coverage', 'Back-and-forth sweeps spaced one tool width apart over all reachable free space, linked by A* transfers (cleaning, mowing, inspection).', 'Coverage'],
+    ['Patrol: nearest neighbour + 2-opt', 'Orders the waypoints by nearest neighbour, then improves the tour with 2-opt swaps over A* path costs.', 'NN + 2-opt'],
+    ['Patrol: visit in click order', 'Baseline: visits the waypoints in the order they were placed, A* between each pair.', 'Click order'],
   ],
-  res: null, t0: 0, dur: 0,
+  defaults: [1, 2],
+  groups: [[0], [1, 2]], // coverage and patrol are different jobs: tick one group at a time
+  res: {}, t0: 0,
   enter() { this.syncUi(); this.plan(); },
+  cov() { return sel().includes(0); },
   syncUi() {
-    const cov = method() === 0;
-    document.querySelectorAll('.cov-only').forEach(e => e.classList.toggle('hidden', !cov));
-    document.querySelectorAll('.tour-only').forEach(e => e.classList.toggle('hidden', cov));
+    document.querySelectorAll('.cov-only').forEach(e => e.classList.toggle('hidden', !this.cov()));
+    document.querySelectorAll('.tour-only').forEach(e => e.classList.toggle('hidden', this.cov()));
   },
   plan() {
-    const m = method(), r = +$('cRadius').value;
-    const t0 = performance.now();
-    let ok;
-    if (m === 0) ok = W.plan_coverage(sc.start.x, sc.start.y, r, +$('tool').value);
-    else {
-      setInput(sc.wps.flatMap(p => [p.x, p.y]));
-      ok = sc.wps.length ? W.plan_patrol(m - 1, sc.start.x, sc.start.y, r, $('closed').checked ? 1 : 0, sc.wps.length) : 0;
+    this.res = {};
+    const r = +$('cRadius').value;
+    for (const m of sel()) {
+      const t0 = performance.now();
+      let ok;
+      if (m === 0) ok = W.plan_coverage(sc.start.x, sc.start.y, r, +$('tool').value);
+      else {
+        setInput(sc.wps.flatMap(p => [p.x, p.y]));
+        ok = sc.wps.length ? W.plan_patrol(m - 1, sc.start.x, sc.start.y, r, $('closed').checked ? 1 : 0, sc.wps.length) : 0;
+      }
+      this.res[m] = { ok, m, ms: performance.now() - t0, path: ok ? buf(0) : [], aux: ok ? buf(1) : [], st: ok ? buf(3) : [] };
     }
-    const ms = performance.now() - t0;
-    this.res = ok ? { m, path: buf(0), aux: buf(1), st: buf(3) } : null;
     this.t0 = performance.now();
-    if (!ok) { stats(m === 0 ? 'no coverage plan ✗' : sc.wps.length ? 'a waypoint is unreachable ✗' : 'click the map to add waypoints'); return; }
-    const len = pathLen(this.res.path);
-    this.dur = len / (0.4 * +$('cSpeed').value) * 1000;
-    if (m === 0) { const [l, sweeps, ratio] = this.res.st; stats(`${sweeps} sweeps · ${l.toFixed(1)} m path\ncovers ${(ratio * 100).toFixed(1)}% of reachable free space\n${ms.toFixed(0)} ms`); }
-    else {
-      const order = Array.from(this.res.aux, i => i + 1).join(' → ');
-      stats(`${this.methods[m][0].replace('Patrol: ', '')}: ${this.res.st[0].toFixed(1)} m\norder: S → ${order}${$('closed').checked ? ' → S' : ''}\n${ms.toFixed(0)} ms`);
+    this.stats();
+  },
+  stats() {
+    const rows = sel().map(m => this.res[m]).filter(Boolean);
+    if (this.cov()) {
+      const r = rows[0];
+      table(['method', 'sweeps', 'length', 'covered'], [{ m: 0, cells: r.ok ? [short(0), r.st[1], `${r.st[0].toFixed(1)} m`, `${(r.st[2] * 100).toFixed(1)}%`] : [short(0), '—', '—', 'no plan'] }]);
+      return;
     }
+    const bl = best(rows.map(r => r.ok ? r.st[0] : null));
+    const out = rows.map(r => ({ m: r.m, cells: [short(r.m), r.ok ? fmt(r.st[0], 1, ' m', bl) : '<span class="bad">—</span>', r.ok ? Array.from(r.aux, i => i + 1).join('→') : '', `${r.ms.toFixed(0)} ms`] }));
+    out.note = sc.wps.length ? 'Click the map to add waypoints; drag or erase them.' : '<span class="bad">click the map to add waypoints</span>';
+    table(['method', 'length', 'order', 'time'], out);
   },
   draw(now) {
-    if (this.res && $('cSpeed')) this.dur = pathLen(this.res.path) / (0.4 * +$('cSpeed').value) * 1000;
     clearCanvas(); drawObstacles(sc.obs, +$('cRadius').value);
-    const r = this.res, m = method();
-    if (r) {
-      const t = ((now - this.t0) % (this.dur + 1500)) / this.dur;
-      const pos = along(r.path, Math.min(1, t));
+    const spd = +$('cSpeed').value * 0.4;
+    const order = sel().filter(m => this.res[m]?.ok).sort((a, b) => (a === focus()) - (b === focus()));
+    const lens = order.map(m => pathLen(this.res[m].path));
+    const d = raceT(now, this.t0, lens, spd / RACE_V);
+    for (const m of order) {
+      const r = this.res[m], L = pathLen(r.path), pos = along(r.path, Math.min(1, d / L));
       if (m === 0) {
-        // cleaned swath up to the robot, then the remaining plan
-        const tool = +$('tool').value * view.s;
+        const tool = +$('tool').value * view.s, n = r.path.length / 2;
         ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-        const n = r.path.length / 2;
         for (let i = 1; i < n; i++) {
           if (!r.aux[i]) continue; // sweeping[i]: the segment ending at point i is a sweep
           ctx.strokeStyle = i <= pos.i ? 'rgba(34,197,94,0.28)' : 'rgba(37,99,235,0.06)'; ctx.lineWidth = tool;
           ctx.beginPath(); ctx.moveTo(X(r.path[2 * i - 2]), Y(r.path[2 * i - 1]));
-          const end = i === pos.i + 1 ? [pos.x, pos.y] : [r.path[2 * i], r.path[2 * i + 1]];
-          if (i > pos.i + 1) { ctx.lineTo(X(r.path[2 * i]), Y(r.path[2 * i + 1])); } else ctx.lineTo(X(end[0]), Y(end[1]));
+          if (i === pos.i + 1) ctx.lineTo(X(pos.x), Y(pos.y)); else ctx.lineTo(X(r.path[2 * i]), Y(r.path[2 * i + 1]));
           ctx.stroke();
         }
         for (let i = 1; i < n; i++) {
@@ -661,27 +773,30 @@ const cleanT = {
         }
         ctx.setLineDash([]);
       } else {
-        polyline(r.path, 2, 'rgba(37,99,235,0.35)', 3);
-        polyline(r.path, 2, C.path, 3.5, [], pos.i + 1);
+        polyline(r.path, 2, colorOf(m) + '55', m === focus() ? 4 : 3);
+        polyline(r.path, 2, colorOf(m), m === focus() ? 4 : 3, [], pos.i + 1);
       }
-      robotDisc(pos.x, pos.y, pos.th, +$('cRadius').value, C.path);
     }
-    if (m > 0) sc.wps.forEach((p, i) => marker(p, '#7c3aed', String(i + 1)));
+    for (const m of order) {
+      const r = this.res[m], pos = along(r.path, Math.min(1, d / pathLen(r.path)));
+      robotDisc(pos.x, pos.y, pos.th, +$('cRadius').value, m === 0 ? C.path : colorOf(m));
+    }
+    if (!this.cov()) sc.wps.forEach((p, i) => marker(p, '#475569', String(i + 1)));
     marker(sc.start, C.start, 'S');
   },
-  handles() { return method() > 0 ? [sc.start, ...sc.wps] : [sc.start]; },
-  onClick(p) { if (method() > 0) { sc.wps.push({ x: p.x, y: p.y }); this.plan(); } },
+  handles() { return this.cov() ? [sc.start] : [sc.start, ...sc.wps]; },
+  onClick(p) { if (!this.cov()) { sc.wps.push({ x: p.x, y: p.y }); this.plan(); } },
   onErase(p) {
-    if (method() === 0) return false;
+    if (this.cov()) return false;
     const i = sc.wps.findIndex(q => hypot(q.x - p.x, q.y - p.y) < 14 / view.s);
     if (i < 0) return false;
     sc.wps.splice(i, 1); this.plan(); return true;
   },
   onDrop() { this.plan(); },
   onEdit() { this.plan(); },
-  onMethod() { this.syncUi(); this.plan(); },
-  help: `<b>Coverage</b>: drag S, change the tool width or draw furniture; green is the area cleaned so far, red dashes are transfers.<br><b>Patrol</b>: click to add waypoints, drag them, Erase removes one. Compare the two patrol methods on the same waypoints.`,
-  legend: [['rgba(34,197,94,0.6)', 'cleaned swath'], [C.path, 'sweeps / tour'], ['rgba(220,38,38,0.7)', 'transfer between sweeps'], ['#7c3aed', 'patrol waypoints']],
+  onSelect() { this.syncUi(); this.plan(); },
+  help: `<b>Patrol</b>: tick both tour methods to drive them on the <b>same waypoints</b> at equal speed. Click to add waypoints, drag them, Erase removes one.<br><b>Coverage</b> (a different job, ticked on its own): green is the area cleaned so far, red dashes are transfers between sweeps.`,
+  legend: [['rgba(34,197,94,0.6)', 'cleaned swath'], ['rgba(220,38,38,0.7)', 'transfer between sweeps'], ['#475569', 'patrol waypoints']],
 };
 
 // ------------------------------------------------------------------ ARM task
@@ -689,17 +804,17 @@ const LINKS = { 2: [1.4, 1.0], 3: [1.0, 0.8, 0.6], 4: [0.8, 0.6, 0.5, 0.45] };
 const armT = {
   label: 'Robot arm',
   methods: [
-    ['RRT', 'Random tree in joint space. Dots show where the end effector is at each tree node.'],
-    ['RRT*', 'RRT with rewiring: shorter joint-space motions as iterations grow.'],
+    ['RRT', 'Random tree in joint space. Grey lines join end-effector positions of the focused method\'s tree nodes.'],
+    ['RRT*', 'RRT with rewiring: shorter joint-space motions as iterations grow (budget capped at 3000).'],
     ['RRT-Connect', 'Two joint-space trees that try to connect: the usual choice for arms.'],
     ['PRM', 'Roadmap of random collision-free arm configurations, then a graph search.'],
   ],
-  res: null, t0: 0, dur: 0, ikA: null, ikB: null,
+  defaults: [0, 2],
+  res: {}, t0: 0, ikA: null, ikB: null,
   enter() { this.setup(); this.plan(); },
   setup() {
-    const L = LINKS[$('links').value];
-    setInput([0, 0, 2.9, ...L]); W.arm_set();
-    this.L = L;
+    this.L = LINKS[$('links').value];
+    setInput([0, 0, 2.9, ...this.L]); W.arm_set();
   },
   fk(q) {
     const pts = [0, 0]; let a = 0, x = 0, y = 0;
@@ -709,37 +824,38 @@ const armT = {
   run(a) {
     const t0 = performance.now();
     const st = W.arm_plan(a, sc.pick.x, sc.pick.y, sc.place.x, sc.place.y, +$('armIters').value, +$('armSeed').value);
-    return { st, a, ms: performance.now() - t0 };
+    const dof = this.L.length, ends = buf(4);
+    const r = { st, a, ms: performance.now() - t0, path: buf(0), edges: buf(2), stats: buf(3), qa: ends.slice(0, dof), qb: ends.slice(dof) };
+    // joint-space length of the smoothed path drives the animation speed
+    const n = r.path.length / dof; r.len = 0;
+    for (let i = 1; i < n; i++) { let d = 0; for (let j = 0; j < dof; j++) d += (r.path[i * dof + j] - r.path[(i - 1) * dof + j]) ** 2; r.len += Math.sqrt(d); }
+    return r;
   },
   plan() {
-    const r = this.run(method());
-    const dof = this.L.length, ends = buf(4);
-    this.res = { ...r, path: buf(0), raw: buf(1), edges: buf(2), stats: buf(3), qa: ends.slice(0, dof), qb: ends.slice(dof) };
+    this.res = {};
+    for (const a of sel()) this.res[a] = this.run(a);
     this.ikA = this.ikB = null;
     this.t0 = performance.now();
-    const name = this.methods[r.a][0];
-    if (r.st === 2 || r.st === 3) { stats(`${r.st === 2 ? 'pick' : 'place'} point unreachable without collision ✗\n(move P / D or change the links)`); return; }
-    const [, raw, smooth, it, nodes] = this.res.stats;
-    if (r.st !== 1) { stats(`${name}: no path ✗ · ${nodes} nodes · ${r.ms.toFixed(0)} ms\ntry more iterations`); return; }
-    const wps = this.res.path.length / dof;
-    let len = 0; for (let i = 1; i < wps; i++) { let d = 0; for (let j = 0; j < dof; j++) d += (this.res.path[i * dof + j] - this.res.path[(i - 1) * dof + j]) ** 2; len += Math.sqrt(d); }
-    this.dur = Math.max(1500, len * 900);
-    stats(`${name}: joint path ${raw.toFixed(2)} rad → ${smooth.toFixed(2)} rad smoothed\n${r.a === 3 ? '' : it + ' iterations · '}${nodes} nodes · ${r.ms.toFixed(0)} ms`);
+    this.stats();
   },
-  compare() {
-    const rows = ['method        joint path   nodes     time'];
-    for (let a = 0; a < this.methods.length; a++) {
-      const r = this.run(a), st = buf(3);
-      rows.push(`${this.methods[a][0].padEnd(13)}${r.st === 1 ? (st[2].toFixed(2) + ' rad').padStart(11) : '    no path'} ${String(st[4] | 0).padStart(7)} ${(r.ms.toFixed(0) + ' ms').padStart(8)}`);
-    }
-    this.plan();
-    stats(rows.join('\n'), true);
+  stats() {
+    const rows = sel().map(a => this.res[a]).filter(Boolean);
+    const any = rows[0];
+    if (any && (any.st === 2 || any.st === 3)) { stats(`${any.st === 2 ? 'pick' : 'place'} point unreachable without collision ✗\n(move P / D or change the links)`); return; }
+    const bs = best(rows.map(r => r.st === 1 ? r.stats[2] : null)), bt = best(rows.map(r => r.ms));
+    const out = rows.map(r => ({ m: r.a, cells: [short(r.a), r.st === 1 ? fmt(r.stats[2], 2, ' rad', bs) : '<span class="bad">no path</span>', `${r.stats[4] | 0}`, fmt(r.ms, 0, ' ms', bt)] }));
+    out.note = 'Joint path = total joint motion after shortcutting. All arms move at the same joint speed.';
+    table(['method', 'joint path', 'nodes', 'time'], out);
   },
-  qAt(t) {
-    const P = this.res.path, dof = this.L.length, n = P.length / dof;
+  qAt(r, d) {
+    const P = r.path, dof = this.L.length, n = P.length / dof;
     if (n < 2) return Array.from(P.slice(0, dof));
-    const f = Math.max(0, Math.min(1, t)) * (n - 1), i = Math.min(n - 2, Math.floor(f)), u = f - i;
-    return Array.from({ length: dof }, (_, j) => lerp(P[i * dof + j], P[(i + 1) * dof + j], u));
+    // walk d radians of joint motion along the path
+    for (let i = 1; i < n; i++) {
+      let seg = 0; for (let j = 0; j < dof; j++) seg += (P[i * dof + j] - P[(i - 1) * dof + j]) ** 2; seg = Math.sqrt(seg);
+      if (d <= seg || i === n - 1) { const u = seg > 0 ? Math.min(1, d / seg) : 1; return Array.from({ length: dof }, (_, j) => lerp(P[(i - 1) * dof + j], P[i * dof + j], u)); }
+      d -= seg;
+    }
   },
   drawArm(q, color, alpha = 1, width = 9) {
     const pts = this.fk(q);
@@ -751,35 +867,36 @@ const armT = {
   },
   draw(now) {
     clearCanvas(); drawObstacles(sc.obs);
-    // reach circle
     const reach = this.L.reduce((a, b) => a + b, 0);
     ctx.strokeStyle = 'rgba(37,99,235,0.15)'; ctx.setLineDash([5, 5]); ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.arc(X(0), Y(0), reach * view.s, 0, 2 * PI); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = '#1d2433'; ctx.fillRect(X(-0.2), Y(0), 0.4 * view.s, 0.3 * view.s);
-    const r = this.res;
-    if (r && r.edges.length) {
-      ctx.strokeStyle = 'rgba(100,116,139,0.22)'; edges(r.edges, 'rgba(100,116,139,0.22)');
-    }
+    const f = this.res[focus()];
+    if (f && f.edges.length) edges(f.edges, 'rgba(100,116,139,0.22)');
     if (this.ikA) this.drawArm(this.ikA, C.start, 0.35);
     if (this.ikB) this.drawArm(this.ikB, C.goal, 0.35);
-    if (r && r.st === 1) {
-      this.drawArm(r.qa, C.start, 0.25); this.drawArm(r.qb, C.goal, 0.25);
-      // end-effector trace
-      const tr = []; for (let k = 0; k <= 60; k++) { const p = this.fk(this.qAt(k / 60)); tr.push(p[p.length - 2], p[p.length - 1]); }
-      polyline(tr, 2, 'rgba(220,38,38,0.6)', 2, [4, 3]);
-      const t = ((now - this.t0) % (this.dur * 2 + 1600)) / this.dur;
-      const tt = t <= 1 ? t : t <= 1.4 ? 1 : t <= 2.4 ? 2.4 - t : 0;
-      const pts = this.drawArm(this.qAt(tt), C.path);
-      // carried part
-      const holding = t > 0 && t < 1.4;
-      const part = holding && t > 0 ? { x: pts[pts.length - 2], y: pts[pts.length - 1] } : t >= 1.4 && t < 2.4 ? sc.place : sc.pick;
-      ctx.fillStyle = '#f59e0b'; ctx.fillRect(X(part.x - 0.1), Y(part.y + 0.08), 0.2 * view.s, 0.16 * view.s);
+    const order = sel().filter(a => this.res[a]?.st === 1).sort((a, b) => (a === focus()) - (b === focus()));
+    if (order.length) {
+      const r0 = this.res[order[0]];
+      this.drawArm(r0.qa, C.start, 0.2); this.drawArm(r0.qb, C.goal, 0.2);
+    }
+    for (const a of order) {
+      const r = this.res[a], tr = [];
+      for (let k = 0; k <= 80; k++) { const p = this.fk(this.qAt(r, r.len * k / 80)); tr.push(p[p.length - 2], p[p.length - 1]); }
+      polyline(tr, 2, colorOf(a), a === focus() ? 3 : 2, [5, 4]);
+    }
+    const d = raceT(now, this.t0, order.map(a => this.res[a].len), 0.4);
+    for (const a of order) {
+      const r = this.res[a];
+      const pts = this.drawArm(this.qAt(r, Math.min(d, r.len)), colorOf(a), a === focus() ? 1 : 0.6, a === focus() ? 9 : 6);
+      const ee = { x: pts[pts.length - 2], y: pts[pts.length - 1] };
+      ctx.fillStyle = '#f59e0b'; ctx.fillRect(X(ee.x - 0.08), Y(ee.y + 0.06), 0.16 * view.s, 0.12 * view.s);
     }
     marker(sc.pick, C.start, 'P'); marker(sc.place, C.goal, 'D');
   },
   handles() { return [sc.pick, sc.place]; },
   onDrag(h) {
-    this.res = null;
+    this.res = {};
     const ok = W.arm_ik(h.x, h.y, 1);
     const q = ok ? Array.from(buf(0)) : null;
     if (h === sc.pick) this.ikA = q; else this.ikB = q;
@@ -787,12 +904,12 @@ const armT = {
   },
   onDrop() { this.plan(); },
   onEdit() { this.plan(); },
-  help: `<b>Drag P</b> (pick) and <b>D</b> (place). The planner finds collision-free inverse kinematics for both, then searches the arm's <i>joint space</i>; grey lines join end-effector positions of tree nodes.<br>Draw boxes or discs to block the way, or change the number of links.`,
-  legend: [[C.path, 'arm'], [C.start, 'pick configuration'], [C.goal, 'place configuration'], ['rgba(220,38,38,0.7)', 'end-effector path']],
+  onSelect() { this.plan(); },
+  help: `Tick several planners to move the <b>same arm</b> from P (pick) to D (place); their arms then move side by side at equal joint speed, dashed lines trace the gripper.<br><b>Drag P / D</b>, draw obstacles, or change the number of links.`,
+  legend: [[C.start, 'pick configuration'], [C.goal, 'place configuration'], ['#f59e0b', 'part in the gripper']],
 };
 
 const TASKS = { path: pathT, car: carT, local: localT, multi: multiT, clean: cleanT, arm: armT };
-const DEFAULT_METHOD = { path: 1, car: 1, local: 0, multi: 0, clean: 0, arm: 2 };
 const T = () => TASKS[task];
 
 // ------------------------------------------------------------------ pointer interaction
@@ -802,7 +919,11 @@ function hitHandle(w) {
   for (const h of T().handles()) { const d = hypot(h.x - w.x, h.y - w.y); if (d < bd) { bd = d; best = h; } }
   return best;
 }
-const pt = e => { const r = cv.getBoundingClientRect(); return toWorld(e.clientX - r.left, e.clientY - r.top); };
+const pt = e => {
+  const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+  view = panels[panelAt(px, py)] || panels[0];
+  return toWorld(px, py);
+};
 cv.addEventListener('pointerdown', e => {
   const w = pt(e);
   cv.setPointerCapture(e.pointerId);
@@ -814,15 +935,15 @@ cv.addEventListener('pointerdown', e => {
   }
   if (tool === 'rect' || tool === 'circle') {
     const o = tool === 'rect' ? { k: 'rect', x0: w.x, y0: w.y, x1: w.x, y1: w.y } : D(w.x, w.y, 0.05);
-    sc.obs.push(o); drag = { obs: o, from: w };
+    sc.obs.push(o); drag = { obs: o, from: w, panel: view };
     return;
   }
   const h = hitHandle(w);
-  if (h) { drag = { handle: h }; return; }
+  if (h) { drag = { handle: h, panel: view }; return; }
   if (w.x >= world.x0 && w.x <= world.x1 && w.y >= world.y0 && w.y <= world.y1) T().onClick?.(w);
 });
 cv.addEventListener('pointermove', e => {
-  const w = pt(e);
+  const w = drag ? (() => { const r = cv.getBoundingClientRect(); view = drag.panel; return toWorld(e.clientX - r.left, e.clientY - r.top); })() : pt(e);
   if (!drag) {
     cv.style.cursor = tool === 'move' ? (hitHandle(w) ? 'grab' : (T().onClick ? 'crosshair' : 'default')) : 'crosshair';
     return;
@@ -863,34 +984,69 @@ for (const [k, t] of Object.entries(TASKS)) {
   const b = document.createElement('button'); b.textContent = t.label; b.dataset.task = k;
   b.onclick = () => setTask(k); nav.appendChild(b);
 }
+function writeHash() {
+  const ch = choice[task];
+  history.replaceState(null, '', `#${task}/${ch.env}/${ch.sel.join(',')}`);
+}
+function renderMethods() {
+  const t = T(), ch = choice[task];
+  $('methods').innerHTML = t.methods.map(([name], i) =>
+    `<label class="m${i === ch.focus ? ' focus' : ''}" data-m="${i}"><input type="checkbox" ${ch.sel.includes(i) ? 'checked' : ''}>` +
+    `<span class="dot" style="background:${colorOf(i)}"></span><span class="name">${name}</span></label>`).join('');
+  $('methods').querySelectorAll('label.m').forEach(l => {
+    const m = +l.dataset.m, cb = l.querySelector('input');
+    cb.onchange = () => toggleMethod(m, cb.checked);
+    l.querySelector('.name').onclick = e => { e.preventDefault(); if (!ch.sel.includes(m)) toggleMethod(m, true); else setFocus(m); };
+  });
+  $('about').innerHTML = `<b style="color:${colorOf(ch.focus)}">${t.methods[ch.focus][0]}</b>: ${t.methods[ch.focus][1]}`;
+}
+function toggleMethod(m, on) {
+  const t = T(), ch = choice[task];
+  if (on) {
+    // methods for different jobs (coverage vs patrol) are not compared with each other
+    if (t.groups) { const g = t.groups.find(g => g.includes(m)); ch.sel = ch.sel.filter(x => g.includes(x)); }
+    if (!ch.sel.includes(m)) ch.sel.push(m);
+    ch.sel.sort((a, b) => a - b);
+    ch.focus = m;
+  } else {
+    if (ch.sel.length === 1) { toast('keep at least one method'); renderMethods(); return; }
+    ch.sel = ch.sel.filter(x => x !== m);
+    if (ch.focus === m) ch.focus = ch.sel[0];
+  }
+  renderMethods(); writeHash();
+  t.onSelect();
+}
+function setFocus(m) {
+  choice[task].focus = m; renderMethods();
+  const t = T();
+  if (t === pathT) { pathT.animStart = performance.now(); pathT.raceStart = pathT.animStart + pathT.animDur; }
+  if (t === carT) carT.replay();
+  t.stats?.();
+}
 function fillSelect(sel, entries, value) {
   sel.innerHTML = entries.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
   sel.value = value;
 }
-function showAbout() { $('about').textContent = T().methods[method()][1]; }
 function setTask(k) {
   task = k;
-  const t = T(), ch = (choice[k] ||= { method: DEFAULT_METHOD[k], env: Object.keys(ENVS[k])[0] });
+  const t = T();
+  panelCount = () => (t.panels ? t.panels() : 1);
+  choice[k] ||= { sel: t.defaults.slice(), focus: t.defaults[0], env: Object.keys(ENVS[k])[0] };
   nav.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.task === k));
   document.querySelectorAll('aside section').forEach(s => s.classList.toggle('hidden', s.dataset.for !== k));
-  fillSelect($('method'), t.methods.map((m, i) => [i, m[0]]), ch.method);
-  fillSelect($('env'), Object.entries(ENVS[k]).map(([v, e]) => [v, e.label]), ch.env);
+  fillSelect($('env'), Object.entries(ENVS[k]).map(([v, e]) => [v, e.label]), choice[k].env);
   $('help').innerHTML = t.help;
   $('legend').innerHTML = t.legend.map(([c, l]) => `<span class="sw" style="background:${c}"></span><span>${l}</span>`).join('');
-  showAbout();
-  history.replaceState(null, '', `#${k}/${ch.env}/${ch.method}`);
+  renderMethods(); writeHash();
   loadScene();
 }
-$('method').onchange = () => {
-  choice[task].method = method(); showAbout();
-  history.replaceState(null, '', `#${task}/${choice[task].env}/${choice[task].method}`);
-  if (T().onMethod) T().onMethod(); else T().enter();
+$('env').onchange = () => { choice[task].env = $('env').value; writeHash(); loadScene(); };
+$('allMethods').onclick = () => {
+  const t = T(), ch = choice[task];
+  const g = t.groups ? t.groups.find(g => g.includes(ch.focus)) : t.methods.map((_, i) => i);
+  ch.sel = g.slice(); renderMethods(); writeHash(); t.onSelect();
 };
-$('env').onchange = () => {
-  choice[task].env = $('env').value;
-  history.replaceState(null, '', `#${task}/${choice[task].env}/${choice[task].method}`);
-  loadScene();
-};
+$('oneMethod').onclick = () => { const ch = choice[task]; ch.sel = [ch.focus]; renderMethods(); writeHash(); T().onSelect(); };
 document.querySelectorAll('#tools button').forEach(b => b.onclick = () => {
   tool = b.dataset.tool;
   document.querySelectorAll('#tools button').forEach(x => x.classList.toggle('on', x === b));
@@ -906,19 +1062,17 @@ bindRange('radius', v => v.toFixed(2)); bindRange('res', v => v.toFixed(2)); bin
 bindRange('iters'); bindRange('seed'); bindRange('anim', v => v ? v : 'off');
 for (const id of ['radius', 'res', 'iters', 'seed', 'wgt']) $(id).addEventListener('change', () => pathT.plan(true));
 $('plan').onclick = () => pathT.plan(true);
-$('compare').onclick = () => pathT.compare();
 
 bindRange('turnR', v => v.toFixed(1) + ' m');
 $('turnR').addEventListener('change', () => carT.plan());
 $('planCar').onclick = () => carT.plan();
 $('replayCar').onclick = () => carT.replay();
-$('compareCar').onclick = () => carT.compare();
 
 bindRange('people'); bindRange('dwaSpeed', v => v + '×');
-$('people').addEventListener('change', () => { localT.touchedPeople = true; localT.people(); });
+$('people').addEventListener('change', () => { localT.touchedPeople = true; localT.spawnPeople(); });
 $('dwaPause').onclick = e => { localT.paused = !localT.paused; e.target.textContent = localT.paused ? 'Resume' : 'Pause'; };
 $('dwaReset').onclick = () => localT.reset();
-$('dwaShuffle').onclick = () => localT.people();
+$('dwaShuffle').onclick = () => localT.spawnPeople();
 
 bindRange('crowdN'); bindRange('crowdSpeed', v => v + '×');
 $('crowdStart').onclick = () => multiT.restart();
@@ -946,17 +1100,20 @@ $('links').onchange = () => armT.enter();
 for (const id of ['armIters', 'armSeed']) $(id).addEventListener('change', () => armT.plan());
 $('planArm').onclick = () => armT.plan();
 $('replayArm').onclick = () => { armT.t0 = performance.now(); };
-$('compareArm').onclick = () => armT.compare();
 
 new ResizeObserver(() => fit()).observe($('stage'));
 function frame(now) { T().draw(now); requestAnimationFrame(frame); }
 
-// deep link: #task/env/method
-const OLD = { dwa: 'local', crowd: 'multi' }; // links from the first version of the page
-let [hTask, hEnv, hMethod] = location.hash.slice(1).split('/');
+// deep link: #task/env/m1,m2,...  (old #dwa and #crowd links still work)
+const OLD = { dwa: 'local', crowd: 'multi' };
+let [hTask, hEnv, hSel] = location.hash.slice(1).split('/');
 hTask = OLD[hTask] || hTask;
 if (TASKS[hTask]) {
-  choice[hTask] = { method: hMethod === undefined ? DEFAULT_METHOD[hTask] : Math.min(TASKS[hTask].methods.length - 1, Math.max(0, +hMethod || 0)), env: ENVS[hTask][hEnv] ? hEnv : Object.keys(ENVS[hTask])[0] };
+  const t = TASKS[hTask];
+  let s = (hSel || '').split(',').filter(v => v !== '').map(Number).filter(v => v >= 0 && v < t.methods.length);
+  if (t.groups && s.length) { const g = t.groups.find(g => g.includes(s[0])); s = s.filter(v => g.includes(v)); }
+  if (!s.length) s = t.defaults.slice();
+  choice[hTask] = { sel: [...new Set(s)].sort((a, b) => a - b), focus: s[0], env: ENVS[hTask][hEnv] ? hEnv : Object.keys(ENVS[hTask])[0] };
   setTask(hTask);
 } else setTask('path');
 requestAnimationFrame(frame);

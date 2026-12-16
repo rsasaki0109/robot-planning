@@ -18,13 +18,19 @@ use std::cell::RefCell;
 
 const NBUF: usize = 6;
 
+/// One DWA robot. Several can drive the same course at once (one per method);
+/// they share the walking people but do not see each other.
 struct Dwa {
     pose: Pose2,
     v: f64,
     w: f64,
     goal: Vec2,
-    movers: Vec<MovingDisc>,
+    /// follow a global A* path (true) or head straight for the goal
+    use_global: bool,
     trail: Vec<Vec2>,
+    rollout: Vec<Vec2>,
+    target: Vec2,
+    status: u32,
     /// global A* path the local planner follows (empty: drive straight at the goal)
     global: Vec<Vec2>,
     progress: usize,
@@ -35,7 +41,8 @@ struct State {
     map: Map2D,
     input: Vec<f64>,
     bufs: [Vec<f64>; NBUF],
-    dwa: Option<Dwa>,
+    dwa: Vec<Dwa>,
+    movers: Vec<MovingDisc>,
     crowd: Option<RvoSim>,
     arm: Option<PlanarArm>,
 }
@@ -45,7 +52,8 @@ thread_local! {
         map: Map2D::new(Vec2::new(0.0, 0.0), Vec2::new(20.0, 12.0)),
         input: Vec::new(),
         bufs: Default::default(),
-        dwa: None,
+        dwa: Vec::new(),
+        movers: Vec::new(),
         crowd: None,
         arm: None,
     });
@@ -378,46 +386,62 @@ fn dwa_cfg() -> DwaConfig {
     }
 }
 
-/// Starts a DWA run with the robot at `(x, y, th)` and no goal.
+/// Removes every DWA robot (the people stay).
 #[no_mangle]
-pub extern "C" fn dwa_init(x: f64, y: f64, th: f64) {
+pub extern "C" fn dwa_clear_robots() {
+    with(|s| s.dwa.clear())
+}
+
+/// Adds a DWA robot at `(x, y, th)`; `global` != 0 makes it follow an A* path to
+/// its goal (A* global + DWA local), otherwise it heads straight for the goal.
+/// Returns the robot index.
+#[no_mangle]
+pub extern "C" fn dwa_add_robot(x: f64, y: f64, th: f64, global: u32) -> u32 {
     with(|s| {
-        s.dwa = Some(Dwa {
+        s.dwa.push(Dwa {
             pose: Pose2::new(x, y, th),
             v: 0.0,
             w: 0.0,
             goal: Vec2::new(x, y),
-            movers: Vec::new(),
+            use_global: global != 0,
             trail: vec![Vec2::new(x, y)],
+            rollout: Vec::new(),
+            target: Vec2::new(x, y),
+            status: 1,
             global: Vec::new(),
             progress: 0,
             global_failed: false,
-        })
+        });
+        (s.dwa.len() - 1) as u32
     })
 }
 
-/// Sets the DWA goal. With `global` != 0 an A* path is planned first and DWA
-/// tracks a carrot point on it; otherwise DWA heads straight for the goal.
-/// `keep_trail` != 0 keeps the driven trail (used when replanning after a map edit).
+/// Sets the goal of every DWA robot; robots following a global path plan it now.
+/// `keep_trail` != 0 keeps the driven trails (used when replanning after a map edit).
 #[no_mangle]
-pub extern "C" fn dwa_set_goal(x: f64, y: f64, global: u32, keep_trail: u32) {
+pub extern "C" fn dwa_set_goal(x: f64, y: f64, keep_trail: u32) {
     with(|s| {
         let State { map, dwa, .. } = s;
-        let Some(d) = dwa.as_mut() else { return };
-        d.goal = Vec2::new(x, y);
-        if keep_trail == 0 {
-            d.trail.clear();
-            d.trail.push(d.pose.pos());
-        }
-        d.global.clear();
-        d.progress = 0;
-        d.global_failed = false;
-        if global != 0 {
-            let r = dwa_cfg().robot_radius_m;
-            let g = OccupancyGrid::from_map(map, 0.1, r + 0.05);
-            match grid::astar(&g, d.pose.pos(), d.goal) {
-                Some(p) => d.global = grid::prune_line_of_sight(map, &p.points, r + 0.1),
-                None => d.global_failed = true,
+        let r = dwa_cfg().robot_radius_m;
+        let g = dwa
+            .iter()
+            .any(|d| d.use_global)
+            .then(|| OccupancyGrid::from_map(map, 0.1, r + 0.05));
+        for d in dwa.iter_mut() {
+            d.goal = Vec2::new(x, y);
+            d.status = 0;
+            if keep_trail == 0 {
+                d.trail.clear();
+                d.trail.push(d.pose.pos());
+            }
+            d.global.clear();
+            d.progress = 0;
+            d.global_failed = false;
+            if let (true, Some(g)) = (d.use_global, g.as_ref()) {
+                match grid::astar(g, d.pose.pos(), d.goal) {
+                    Some(p) => d.global = grid::prune_line_of_sight(map, &p.points, r + 0.1),
+                    None => d.global_failed = true,
+                }
             }
         }
     })
@@ -427,24 +451,18 @@ pub extern "C" fn dwa_set_goal(x: f64, y: f64, global: u32, keep_trail: u32) {
 #[no_mangle]
 pub extern "C" fn dwa_add_mover(x: f64, y: f64, vx: f64, vy: f64, r: f64) {
     with(|s| {
-        if let Some(d) = s.dwa.as_mut() {
-            d.movers.push(MovingDisc {
-                pos: Vec2::new(x, y),
-                vel: Vec2::new(vx, vy),
-                radius_m: r,
-            });
-        }
+        s.movers.push(MovingDisc {
+            pos: Vec2::new(x, y),
+            vel: Vec2::new(vx, vy),
+            radius_m: r,
+        })
     })
 }
 
 /// Removes all walking people.
 #[no_mangle]
 pub extern "C" fn dwa_clear_movers() {
-    with(|s| {
-        if let Some(d) = s.dwa.as_mut() {
-            d.movers.clear();
-        }
-    })
+    with(|s| s.movers.clear())
 }
 
 /// Pure-pursuit carrot on the global path: the first point at least `look`
@@ -483,36 +501,33 @@ fn carrot(d: &mut Dwa, look: f64) -> Vec2 {
     d.goal
 }
 
-/// One 0.1 s DWA control step (robot and people move).
-///
-/// Buffers: 0 robot `[x, y, theta, v, w, goal_x, goal_y, clearance, carrot_x, carrot_y]`,
-/// 1 predicted rollout `x y`, 2 people `x y r`, 3 trail `x y`, 4 global path `x y`.
-/// Returns 0 driving, 1 arrived, 2 no admissible command, 3 no global path (driving straight).
+/// One 0.1 s control step: every DWA robot picks and applies a command, then the people move.
 #[no_mangle]
-pub extern "C" fn dwa_step() -> u32 {
+pub extern "C" fn dwa_step() {
     with(|s| {
-        clear_bufs(s);
-        let State { map, bufs, dwa, .. } = s;
-        let Some(d) = dwa.as_mut() else { return 2 };
+        let State { map, dwa, movers, .. } = s;
         let cfg = dwa_cfg();
-        let arrived = d.pose.pos().dist(d.goal) < 0.25;
-        let target = carrot(d, 1.5);
-        let mut status = if d.global_failed { 3 } else { 0 };
-        if arrived {
-            d.v = 0.0;
-            d.w = 0.0;
-            status = 1;
-        } else {
-            match dwa::plan_with_movers(map, &d.movers, d.pose, d.v, d.w, target, &cfg) {
+        for d in dwa.iter_mut() {
+            let target = carrot(d, 1.5);
+            d.target = target;
+            d.rollout.clear();
+            if d.pose.pos().dist(d.goal) < 0.25 {
+                d.v = 0.0;
+                d.w = 0.0;
+                d.status = 1;
+                continue;
+            }
+            d.status = if d.global_failed { 3 } else { 0 };
+            match dwa::plan_with_movers(map, movers, d.pose, d.v, d.w, target, &cfg) {
                 Some(cmd) => {
                     d.v = cmd.v_mps;
                     d.w = cmd.w_radps;
-                    push_pts(&mut bufs[1], &cmd.rollout.iter().map(|p| p.pos()).collect::<Vec<_>>());
+                    d.rollout = cmd.rollout.iter().map(|p| p.pos()).collect();
                 }
                 None => {
                     d.v = 0.0;
                     d.w = 0.0;
-                    status = 2;
+                    d.status = 2;
                 }
             }
             let p = dwa::rollout(d.pose, d.v, d.w, cfg.dt_s, 1)[1];
@@ -525,7 +540,7 @@ pub extern "C" fn dwa_step() -> u32 {
             }
         }
         // people walk and bounce off walls and obstacles
-        for m in d.movers.iter_mut() {
+        for m in movers.iter_mut() {
             let next = m.pos + m.vel * cfg.dt_s;
             if map.is_free(next, m.radius_m) {
                 m.pos = next;
@@ -544,12 +559,26 @@ pub extern "C" fn dwa_step() -> u32 {
                 }
             }
         }
-        let clearance = d
-            .movers
+    })
+}
+
+/// State of DWA robot `i`. Buffers: 0 `[x, y, theta, v, w, goal_x, goal_y, clearance,
+/// carrot_x, carrot_y]`, 1 predicted rollout `x y`, 3 trail `x y`, 4 global path `x y`.
+/// Returns 0 driving, 1 arrived (or idle), 2 no admissible command, 3 no global path
+/// (driving straight), 9 no such robot.
+#[no_mangle]
+pub extern "C" fn dwa_get(i: u32) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let State {
+            map, bufs, dwa, movers, ..
+        } = s;
+        let Some(d) = dwa.get(i as usize) else { return 9 };
+        let clearance = movers
             .iter()
             .map(|m| d.pose.pos().dist(m.pos) - m.radius_m)
             .fold(map.clearance(d.pose.pos()), f64::min)
-            - cfg.robot_radius_m;
+            - dwa_cfg().robot_radius_m;
         bufs[0].extend_from_slice(&[
             d.pose.x,
             d.pose.y,
@@ -559,15 +588,24 @@ pub extern "C" fn dwa_step() -> u32 {
             d.goal.x,
             d.goal.y,
             clearance,
-            target.x,
-            target.y,
+            d.target.x,
+            d.target.y,
         ]);
-        for m in &d.movers {
-            bufs[2].extend_from_slice(&[m.pos.x, m.pos.y, m.radius_m]);
-        }
+        push_pts(&mut bufs[1], &d.rollout);
         push_pts(&mut bufs[3], &d.trail);
         push_pts(&mut bufs[4], &d.global);
-        status
+        d.status
+    })
+}
+
+/// Walking people. Buffer 2: `x y r` per person.
+#[no_mangle]
+pub extern "C" fn dwa_people() {
+    with(|s| {
+        s.bufs[2].clear();
+        for m in &s.movers {
+            s.bufs[2].extend_from_slice(&[m.pos.x, m.pos.y, m.radius_m]);
+        }
     })
 }
 
@@ -1030,19 +1068,18 @@ mod tests {
         map_add_rect(9.0, 3.0, 10.0, 9.0);
         map_add_rect(6.0, 3.0, 10.0, 4.0);
         map_add_rect(6.0, 8.0, 10.0, 9.0);
-        for (global, expect) in [(1, true), (0, false)] {
-            dwa_init(7.5, 6.0, 0.0);
-            dwa_set_goal(17.0, 6.0, global, 0);
-            let mut st = 0;
-            for _ in 0..800 {
-                st = dwa_step();
-                if st == 1 {
-                    break;
-                }
-            }
-            let r = read(0);
-            assert_eq!(st == 1, expect, "global {global}: status {st} at {:?}", &r[..3]);
+        // both methods drive the same course at once
+        dwa_clear_movers();
+        dwa_clear_robots();
+        assert_eq!(dwa_add_robot(7.5, 6.0, 0.0, 0), 0);
+        assert_eq!(dwa_add_robot(7.5, 6.0, 0.0, 1), 1);
+        dwa_set_goal(17.0, 6.0, 0);
+        for _ in 0..800 {
+            dwa_step();
         }
+        assert_eq!(dwa_get(1), 1, "A* + DWA arrives");
+        assert_ne!(dwa_get(0), 1, "DWA alone stays in the trap");
+        assert_eq!(dwa_get(2), 9);
     }
 
     #[test]

@@ -23,7 +23,7 @@
   main { flex: 1; display: flex; min-height: 0; }
   #stage { flex: 1; position: relative; min-width: 0; min-height: 320px; }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
-  aside { width: 310px; flex: none; background: var(--panel); border-left: 1px solid var(--line); padding: 14px 16px; overflow-y: auto; }
+  aside { width: 350px; flex: none; background: var(--panel); border-left: 1px solid var(--line); padding: 14px 16px; overflow-y: auto; }
   aside h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 18px 0 8px; }
   aside h2:first-child { margin-top: 0; }
   .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
@@ -38,7 +38,7 @@
   .tools { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
   .tools button.on { background: var(--ink); color: #fff; border-color: var(--ink); }
   .btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-  .stats { font-variant-numeric: tabular-nums; background: var(--bg); border-radius: 8px; padding: 8px 10px; white-space: pre-line; min-height: 3.2em; }
+  .stats { font-variant-numeric: tabular-nums; background: var(--bg); border-radius: 8px; padding: 8px 10px; white-space: pre-line; min-height: 3.2em; overflow-x: auto; }
   .stats.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; white-space: pre; overflow-x: auto; }
   .help { color: var(--muted); font-size: 12.5px; }
   .help b { color: var(--ink); font-weight: 600; }
@@ -46,6 +46,21 @@
   .legend { display: grid; grid-template-columns: 18px 1fr; gap: 4px 8px; align-items: center; font-size: 12.5px; color: var(--muted); }
   .sw { width: 18px; height: 4px; border-radius: 2px; }
   .hidden { display: none !important; }
+  .hint { text-transform: none; letter-spacing: 0; font-weight: 400; color: #9ca3af; }
+  #methods { display: flex; flex-direction: column; gap: 2px; }
+  label.m { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  label.m:hover { background: var(--bg); }
+  label.m.focus { background: #eef2ff; }
+  label.m .name { flex: 1; }
+  .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; flex: none; }
+  table.res { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.res th { text-align: left; color: var(--muted); font-weight: 500; padding: 0 4px 4px; }
+  table.res td { padding: 3px 4px; border-top: 1px solid var(--line); white-space: nowrap; }
+  table.res tr[data-m] { cursor: pointer; }
+  table.res tr.focus td { background: #eef2ff; }
+  table.res b { color: #15803d; }
+  .bad { color: #dc2626; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 6px; white-space: normal; }
   #toast { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 6px 12px; border-radius: 999px; font-size: 13px; pointer-events: none; opacity: 0; transition: opacity .2s; }
   #toast.show { opacity: .92; }
   @media (max-width: 760px) {
@@ -60,16 +75,18 @@
 <header>
   <div>
     <h1><a href="https://github.com/rsasaki0109/robot-planning">robo-planning</a> playground</h1>
-    <div class="sub">Rust planners compiled to WebAssembly · 手法と環境を選んで遊べる経路計画</div>
+    <div class="sub">Compare planners on the same course · 同じコースで手法を比べる</div>
   </div>
   <nav id="tabs"></nav>
 </header>
 <main>
   <div id="stage"><canvas id="cv"></canvas><div id="toast"></div></div>
   <aside>
-    <h2>Method &amp; environment</h2>
-    <div class="row"><label>Method</label><select id="method" class="big"></select></div>
-    <div class="row"><label>Environment</label><select id="env"></select></div>
+    <h2>Course</h2>
+    <div class="row"><label>Environment</label><select id="env" class="big"></select></div>
+    <h2>Methods to compare <span class="hint">tick several · click a name to focus</span></h2>
+    <div id="methods"></div>
+    <div class="btns"><button id="allMethods">Tick all</button><button id="oneMethod">Only the focused one</button></div>
     <div class="about" id="about"></div>
 
     <h2>Edit</h2>
@@ -93,14 +110,14 @@
       <div class="row samp-only"><label>Iterations</label><input type="range" id="iters" min="200" max="8000" step="100" value="3000"><output id="itersO"></output></div>
       <div class="row samp-only"><label>Seed</label><input type="range" id="seed" min="1" max="99" step="1" value="1"><output id="seedO"></output></div>
       <div class="row"><label>Animation</label><input type="range" id="anim" min="0" max="10" step="1" value="6"><output id="animO"></output></div>
-      <div class="btns"><button class="primary" id="plan">Plan ▶</button><button id="compare">Compare all methods</button></div>
+      <div class="btns"><button class="primary" id="plan">Plan ▶</button></div>
     </section>
 
     <!-- car -->
     <section data-for="car" class="hidden">
       <h2>Settings</h2>
       <div class="row"><label>Turn radius</label><input type="range" id="turnR" min="2" max="8" step="0.5" value="4"><output id="turnRO"></output></div>
-      <div class="btns"><button class="primary" id="planCar">Plan ▶</button><button id="replayCar">Replay drive</button><button id="compareCar">Compare all</button></div>
+      <div class="btns"><button class="primary" id="planCar">Plan ▶</button><button id="replayCar">Replay drive</button></div>
     </section>
 
     <!-- local planning -->
@@ -138,7 +155,7 @@
       <div class="row"><label>Links</label><select id="links"><option value="2">2 links</option><option value="3" selected>3 links</option><option value="4">4 links</option></select></div>
       <div class="row"><label>Iterations</label><input type="range" id="armIters" min="500" max="20000" step="500" value="4000"><output id="armItersO"></output></div>
       <div class="row"><label>Seed</label><input type="range" id="armSeed" min="1" max="99" step="1" value="1"><output id="armSeedO"></output></div>
-      <div class="btns"><button class="primary" id="planArm">Plan ▶</button><button id="replayArm">Replay</button><button id="compareArm">Compare all</button></div>
+      <div class="btns"><button class="primary" id="planArm">Plan ▶</button><button id="replayArm">Replay</button></div>
     </section>
 
     <h2>Result</h2>
