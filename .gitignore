@@ -1,2 +1,4 @@
 /target
 /out
+/web/target
+/web/www/*.wasm
