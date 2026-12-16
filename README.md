@@ -12,7 +12,7 @@ different controllers.
 ![robo-planning hero](docs/media/hero.gif)
 
 **▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — tick several methods and compare them on the same course for six tasks (path planning, car parking, DWA among people, multi-robot, cleaning & patrol, robot arm), compiled to WebAssembly ([web/](web/)).
-同じコースで複数の手法を同時に走らせて比べられます。障害物やスタート・ゴールも動かせます。
+同じコースで複数の手法を Web Worker で並列に計画し、同時に走らせて比べられます。障害物やスタート・ゴールも動かせます。
 
 ## Gallery by task
 

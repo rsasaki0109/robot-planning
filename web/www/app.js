@@ -1,10 +1,13 @@
 // robo-planning playground: canvas UI over the WebAssembly bindings in ../src/lib.rs.
 
 // ------------------------------------------------------------------ wasm
+import { runner } from './planners.js';
 const wasmUrl = 'robo_planning_web.wasm';
-const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmUrl), {})
-  .catch(async () => WebAssembly.instantiate(await (await fetch(wasmUrl)).arrayBuffer(), {}));
-const W = instance.exports;
+const wasmModule = await WebAssembly.compileStreaming(fetch(wasmUrl))
+  .catch(async () => WebAssembly.compile(await (await fetch(wasmUrl)).arrayBuffer()));
+// the main thread keeps its own instance for the per-frame simulations (DWA,
+// crowds) and quick queries; heavy planning runs in the worker pool below
+const W = (await WebAssembly.instantiate(wasmModule, {})).exports;
 const buf = i => new Float64Array(W.memory.buffer, W.buf_ptr(i), W.buf_len(i)).slice();
 function setInput(values) {
   const p = W.input(values.length);
@@ -272,7 +275,7 @@ function table(cols, rows) {
   const s = $('stats'); s.classList.remove('mono');
   s.innerHTML = `<table class="res"><tr><th></th>${cols.map(c => `<th>${c}</th>`).join('')}</tr>` +
     rows.map(r => `<tr class="${r.m === focus() ? 'focus' : ''}" data-m="${r.m}"><td><span class="dot" style="background:${colorOf(r.m)}"></span></td>${r.cells.map(c => `<td>${c}</td>`).join('')}</tr>`).join('') + '</table>' +
-    (rows.note ? `<div class="note">${rows.note}</div>` : '');
+    (rows.note ? `<div class="note">${rows.note}</div>` : '') + (rows.extra || '');
   s.querySelectorAll('tr[data-m]').forEach(tr => tr.onclick = () => setFocus(+tr.dataset.m));
 }
 const best = (vals, lower = true) => { const f = vals.filter(v => v !== null && isFinite(v)); return f.length ? (lower ? Math.min(...f) : Math.max(...f)) : null; };
@@ -287,6 +290,120 @@ function raceT(now, start, lengths, speed = 1) {
   const dur = longest / (RACE_V * speed) * 1000;
   const t = (now - start) % (dur + 1500);
   return Math.min(t, dur) / 1000 * RACE_V * speed; // metres driven so far
+}
+
+
+// ------------------------------------------------------------------ worker pool
+// Every ticked method is planned as its own job. Jobs run concurrently on a pool
+// of Web Workers, each with its own wasm instance, so results come back as each
+// method finishes. Only the newest request per method is kept: while dragging,
+// a slow method skips stale positions instead of queueing them.
+const THREADS = Math.min(8, Math.max(2, (navigator.hardwareConcurrency || 4) - 1));
+const pool = {
+  workers: [], limit: THREADS, wanted: new Map(), running: new Set(), local: null,
+  init() {
+    try {
+      for (let i = 0; i < THREADS; i++) {
+        const w = new Worker(new URL('worker.js', import.meta.url), { type: 'module' });
+        w.ready = false; w.job = null;
+        w.onmessage = e => {
+          if (e.data.ready) { w.ready = true; this.pump(); return; }
+          const j = w.job; w.job = null; this.running.delete(j.key);
+          this.finish(j, e.data.result, e.data.ms, e.data.error);
+        };
+        w.onerror = e => { e.preventDefault?.(); this.fallback(); };
+        w.postMessage({ module: wasmModule });
+        this.workers.push(w);
+      }
+    } catch { this.fallback(); }
+  },
+  // no workers (old browser, file://): run the jobs one by one on the page
+  fallback() {
+    if (this.local) return;
+    for (const w of this.workers) { if (w.job) this.wanted.set(w.job.key, w.job); w.terminate(); }
+    this.workers = []; this.running.clear();
+    this.local = runner(W);
+    for (const b of [T().batch]) if (b) b.threads = 1;
+    const el = document.getElementById('threads'); if (el) el.textContent = 'no Web Workers here: one after another';
+    this.pump();
+  },
+  threads() { return this.local ? 1 : this.limit; },
+  setLimit(n) { this.limit = n; this.pump(); },
+  request(key, job, cb) {
+    this.wanted.delete(key); // re-append: keys are served oldest first
+    this.wanted.set(key, { key, job, cb });
+    this.pump();
+  },
+  cancel(prefix) { for (const k of [...this.wanted.keys()]) if (k.startsWith(prefix)) this.wanted.delete(k); },
+  finish(j, result, ms, error) {
+    if (error) console.error('planner job failed:', error);
+    j.cb(result, ms, !this.wanted.has(j.key) && !this.running.has(j.key));
+    this.pump();
+  },
+  pump() {
+    if (this.local) {
+      if (this.busy || !this.wanted.size) return;
+      this.busy = true;
+      setTimeout(() => { // one job per macrotask keeps the page responsive
+        this.busy = false;
+        const [key, j] = this.wanted.entries().next().value; this.wanted.delete(key);
+        const t0 = performance.now(); let r = null, err = null;
+        try { r = this.local(j.job); } catch (e) { err = String(e); }
+        this.finish(j, r, performance.now() - t0, err);
+      }, 0);
+      return;
+    }
+    const busy = this.workers.filter(w => w.job).length;
+    let free = this.limit - busy;
+    for (const w of this.workers) {
+      if (free <= 0) break;
+      if (!w.ready || w.job) continue;
+      const next = [...this.wanted.values()].find(j => !this.running.has(j.key));
+      if (!next) break;
+      this.wanted.delete(next.key); this.running.add(next.key);
+      w.job = next; w.postMessage(next.job); free--;
+    }
+  },
+};
+pool.init();
+
+// Launch one job per method for task object t. done(m, result) stores a result;
+// t.pend holds the methods still running and t.batch the timing of this round.
+function launch(t, kind, ms, jobOf, done, reset = true) {
+  const now = performance.now();
+  if (reset) { t.res = {}; t.pend = {}; pool.cancel(kind + ':'); }
+  t.batch = { t0: now, n: ms.length, done: 0, sum: 0, wall: null, threads: pool.threads() };
+  const scene = sc, batch = t.batch;
+  for (const m of ms) {
+    t.pend[m] = now;
+    pool.request(`${kind}:${m}`, { kind, m, world: sc.world, obs: sc.obs, ...jobOf(m) }, (r, cpu, latest) => {
+      if (sc !== scene || !sel().includes(m) || TASKS[task] !== t) return;
+      if (r) { r.ms = cpu; r.m = m; done(m, r); }
+      if (latest) {
+        delete t.pend[m];
+        if (!r) t.res[m] = { m, ms: cpu, ok: 0, st: new Float64Array(4), failed: true };
+        if (batch === t.batch) { batch.done++; batch.sum += cpu; if (batch.done === batch.n) batch.wall = performance.now() - batch.t0; }
+      }
+      t.stats();
+    });
+  }
+  t.stats();
+}
+// table rows in tick order, with a running timer for methods still planning
+function ordered(t, rowOf, ncols) {
+  const out = [];
+  for (const m of sel()) {
+    if (t.res[m]) out.push(rowOf(t.res[m]));
+    else if (t.pend?.[m] !== undefined) out.push({ m, cells: [short(m), `<span class="wait">⏳ ${((performance.now() - t.pend[m]) / 1000).toFixed(1)} s</span>`, ...Array(ncols - 2).fill('')] });
+  }
+  return out;
+}
+function timing(t) {
+  const b = t.batch;
+  if (!b || b.n < 2) return '';
+  const th = `${b.threads} thread${b.threads > 1 ? 's' : ''}`;
+  if (b.wall === null) return `<div class="note">⚡ ${b.n} jobs on ${th}…</div>`;
+  return `<div class="note">⚡ ${b.n} methods on ${th}: wall ${b.wall.toFixed(0)} ms vs Σ compute ${b.sum.toFixed(0)} ms (×${(b.sum / Math.max(1, b.wall)).toFixed(1)})</div>`;
 }
 
 // ------------------------------------------------------------------ PATH task
@@ -304,7 +421,7 @@ const pathT = {
     ['PRM', 'Probabilistic roadmap: random free samples linked to nearby neighbours, then a graph search.'],
   ],
   defaults: [1, 4, 6, 7],
-  res: {}, animStart: 0, animDur: 0, raceStart: 0,
+  res: {}, pend: {}, animStart: 0, animDur: 0, raceStart: 0,
   enter() { this.syncUi(); this.plan(true); },
   isGrid(a) { return a < 5; },
   syncUi() {
@@ -313,29 +430,29 @@ const pathT = {
     document.querySelectorAll('.samp-only').forEach(e => e.classList.toggle('hidden', !s.some(a => !this.isGrid(a))));
     document.querySelectorAll('.w-only').forEach(e => e.classList.toggle('hidden', !s.includes(2)));
   },
-  run(a) {
-    const t0 = performance.now();
-    const ok = W.plan_point(a, sc.start.x, sc.start.y, sc.goal.x, sc.goal.y, +$('radius').value,
-      +$('res').value, +$('iters').value, +$('seed').value, +$('wgt').value);
-    return { ok, a, ms: performance.now() - t0, path: buf(0), cells: buf(1), edges: buf(2), st: buf(3), post: buf(4) };
-  },
-  plan(animate = false, only = null) {
-    this.res = only ? this.res : {};
-    for (const a of only || sel()) this.res[a] = this.run(a);
+  plan(animate = false) {
     const speed = +$('anim').value;
-    this.animDur = animate && speed > 0 ? 2400 / speed : 0;
-    this.animStart = performance.now();
-    this.raceStart = this.animStart + this.animDur;
-    this.stats();
+    this.animate = animate && speed > 0;
+    this.animDur = this.animate ? 2400 / speed : 0;
+    this.animStart = this.raceStart = performance.now();
+    const p = { start: { ...sc.start }, goal: { ...sc.goal }, radius: +$('radius').value, res: +$('res').value, iters: +$('iters').value, seed: +$('seed').value, w: +$('wgt').value };
+    launch(this, 'path', sel(), () => p, (a, r) => {
+      this.res[a] = r;
+      // replay the search of the focused method when it arrives; restart the race
+      const now = performance.now();
+      if (a === focus()) this.animStart = now;
+      this.raceStart = Math.max(now, this.animStart + this.animDur);
+    }, !this.dragging);
   },
   stats() {
     const rows = sel().filter(a => this.res[a]).map(a => this.res[a]);
     const len = rows.map(r => r.ok ? r.st[0] : null), post = rows.map(r => r.ok ? r.st[3] : null);
     const bl = best(len), bp = best(post), bt = best(rows.map(r => r.ms));
-    const out = rows.map(r => ({
-      m: r.a, cells: [short(r.a), r.ok ? fmt(r.st[0], 2, ' m', bl) : '<span class="bad">no path</span>', r.ok ? fmt(r.st[3], 2, ' m', bp) : '—',
-        this.isGrid(r.a) ? `${r.st[1]} cells` : r.a === 8 ? `${r.st[2]} nodes` : `${r.st[1]} it`, fmt(r.ms, 1, ' ms', bt)],
-    }));
+    const out = ordered(this, r => ({
+      m: r.m, cells: [short(r.m), r.ok ? fmt(r.st[0], 2, ' m', bl) : '<span class="bad">no path</span>', r.ok ? fmt(r.st[3], 2, ' m', bp) : '—',
+        !r.ok && !r.st.length ? '—' : this.isGrid(r.m) ? `${r.st[1]} cells` : r.m === 8 ? `${r.st[2]} nodes` : `${r.st[1]} it`, fmt(r.ms, 1, ' ms', bt)],
+    }), 5);
+    out.extra = timing(this);
     out.note = 'Smoothed = line-of-sight pruning (grid) or shortcutting (sampling). Click a row to show its search.';
     table(['method', 'length', 'smoothed', 'work', 'time'], out);
   },
@@ -343,6 +460,7 @@ const pathT = {
     clearCanvas(); drawObstacles(sc.obs, +$('radius').value);
     const f = this.res[focus()];
     const t = this.animDur ? Math.min(1, (now - this.animStart) / this.animDur) : 1;
+    const racing = now >= this.raceStart;
     if (f) {
       const nc = f.cells.length / 2, shown = Math.floor(nc * t), cs = +$('res').value * view.s;
       for (let i = 0; i < shown; i++) {
@@ -352,11 +470,12 @@ const pathT = {
       }
       edges(f.edges, C.tree, Math.floor(f.edges.length / 4 * t));
     }
-    if (t >= 1) {
+    {
       const order = sel().filter(a => this.res[a]?.ok).sort((a, b) => (a === focus()) - (b === focus()));
-      for (const a of order) polyline(this.res[a].path, 2, colorOf(a), a === focus() ? 4 : 2.5, [], Infinity);
-      // race along the paths at equal speed
+      for (const a of order) if (a !== focus() || t >= 1) polyline(this.res[a].path, 2, colorOf(a), a === focus() ? 4 : 2.5, [], Infinity);
+      // race along the paths at equal speed once every method has answered
       const lens = order.map(a => this.res[a].st[0]);
+      if (!racing || Object.keys(this.pend).length) order.length = 0;
       const d = raceT(now, this.raceStart, lens);
       for (const a of order) {
         const r = this.res[a], p = along(r.path, Math.min(1, d / r.st[0]));
@@ -367,12 +486,10 @@ const pathT = {
   },
   handles() { return [sc.start, sc.goal]; },
   onDrag() {
-    // grid planners follow the pointer; sampling planners run on release
-    const live = sel().filter(a => this.isGrid(a) || ((a === 5 || a === 7) && +$('iters').value <= 4000));
-    for (const a of sel()) if (!live.includes(a)) delete this.res[a];
-    this.plan(false, live);
+    // every method follows the pointer, each on its own thread at its own pace
+    this.dragging = true; this.plan(false);
   },
-  onDrop() { this.plan(true); },
+  onDrop() { this.dragging = false; this.plan(true); },
   onEdit() { this.plan(true); },
   onSelect() { this.syncUi(); this.plan(true); },
   help: `Tick several methods to run them on the <b>same course</b>; their robots then race along the paths at equal speed.<br><b>Drag S / G</b> to move start and goal. <b>Box / Disc</b>: drag to add an obstacle, <b>Erase</b>: click one.<br>The shaded band is the robot radius the planners keep clear.`,
@@ -389,30 +506,29 @@ const carT = {
     ['Reeds-Shepp curve', 'Shortest path when the car may also reverse. Ignores obstacles: ghosts mark collisions.', 'Reeds-Shepp'],
   ],
   defaults: [0, 1, 3],
-  res: {}, t0: 0, explDur: 900,
+  res: {}, pend: {}, t0: 0, explDur: 0,
   enter() { this.plan(); },
-  run(m) {
-    const t0 = performance.now();
-    const ok = W.plan_car(m, sc.start.x, sc.start.y, sc.start.th, sc.goal.x, sc.goal.y, sc.goal.th, +$('turnR').value, sc.res || 0.4);
-    return { ok, m, ms: performance.now() - t0, poses: buf(0), expl: buf(1), hits: buf(2), st: buf(3) };
-  },
-  plan(only = null) {
-    this.res = only ? this.res : {};
-    for (const m of only || sel()) this.res[m] = this.run(m);
-    this.t0 = performance.now();
-    this.explDur = this.res[focus()] && focus() < 2 ? 900 : 0;
-    this.stats();
+  plan() {
+    const p = { start: { ...sc.start }, goal: { ...sc.goal }, turnR: +$('turnR').value, xyRes: sc.res || 0.4 };
+    this.t0 = performance.now(); this.explDur = 0;
+    launch(this, 'car', sel(), () => p, (m, r) => {
+      this.res[m] = r;
+      // replay the focused search when it arrives, then all cars drive together
+      if (m === focus() && !this.dragging) { this.t0 = performance.now(); this.explDur = m < 2 ? 900 : 0; }
+      else if (!this.dragging) this.t0 = Math.max(this.t0, performance.now() - this.explDur);
+    }, !this.dragging);
   },
   stats() {
     const rows = sel().filter(m => this.res[m]).map(m => this.res[m]);
     const ok = r => r.ok && !r.st[3];
     const bl = best(rows.map(r => ok(r) ? r.st[0] : null)), bc = best(rows.map(r => ok(r) ? r.st[2] : null));
     const free = W.car_free(sc.start.x, sc.start.y, sc.start.th) && W.car_free(sc.goal.x, sc.goal.y, sc.goal.th);
-    const out = rows.map(r => ({
+    const out = ordered(this, r => ({
       m: r.m, cells: [short(r.m),
         !r.ok ? '<span class="bad">no path</span>' : r.st[3] ? `<span class="bad">${r.st[0].toFixed(1)} m ✗</span>` : fmt(r.st[0], 1, ' m', bl),
         r.ok ? fmt(r.st[2], 0, '', bc) : '—', r.ok ? (r.st[3] ? '<span class="bad">hits ✗</span>' : '✓') : '—', `${r.ms.toFixed(0)} ms`],
-    }));
+    }), 5);
+    out.extra = timing(this);
     out.note = !free ? '<span class="bad">start or goal pose is in collision</span>' : 'Cusps = changes of driving direction. Curves ignore obstacles; Hybrid A* plans around them.';
     table(['method', 'length', 'cusps', 'free', 'time'], out);
   },
@@ -430,6 +546,7 @@ const carT = {
     }
     if (te < 1) { this.handlesDraw(); return; }
     const order = sel().filter(m => this.res[m]?.ok).sort((a, b) => (a === focus()) - (b === focus()));
+    const waiting = Object.keys(this.pend).length > 0;
     for (const m of order) {
       const p = this.res[m].poses, n = p.length / 4;
       ctx.lineWidth = m === focus() ? 4 : 2.5; ctx.lineCap = 'round'; ctx.strokeStyle = colorOf(m);
@@ -439,7 +556,7 @@ const carT = {
       }
       ctx.setLineDash([]);
     }
-    const d = raceT(now, this.t0 + this.explDur, order.map(m => this.res[m].st[0]), 1.5);
+    const d = waiting ? 0 : raceT(now, this.t0 + this.explDur, order.map(m => this.res[m].st[0]), 1.5);
     for (const m of order) {
       const r = this.res[m], p = r.poses, n = p.length / 4;
       // pose at arc length d
@@ -461,12 +578,8 @@ const carT = {
   },
   knob(p) { const L = Math.max(5.0, 60 / view.s); return { x: p.x + L * Math.cos(p.th), y: p.y + L * Math.sin(p.th), rot: p }; },
   handles() { return [sc.start, sc.goal, this.knob(sc.start), this.knob(sc.goal)]; },
-  onDrag() {
-    // the curves are instant; Hybrid A* runs on release
-    for (const m of sel()) if (m < 2) delete this.res[m];
-    this.plan(sel().filter(m => m >= 2));
-  },
-  onDrop() { this.plan(); },
+  onDrag() { this.dragging = true; this.plan(); },
+  onDrop() { this.dragging = false; this.plan(); },
   onEdit() { this.plan(); },
   onSelect() { this.plan(); },
   help: `Tick several methods to plan the <b>same manoeuvre</b>; the cars then drive their paths side by side. Dashed = reversing.<br><b>Drag S / G</b> to move the car, <b>drag the white knob</b> to turn it. Grey = pose in collision. Orange dots: poses the focused Hybrid A* explored.`,
@@ -713,7 +826,7 @@ const cleanT = {
   ],
   defaults: [1, 2],
   groups: [[0], [1, 2]], // coverage and patrol are different jobs: tick one group at a time
-  res: {}, t0: 0,
+  res: {}, pend: {}, t0: 0,
   enter() { this.syncUi(); this.plan(); },
   cov() { return sel().includes(0); },
   syncUi() {
@@ -721,30 +834,23 @@ const cleanT = {
     document.querySelectorAll('.tour-only').forEach(e => e.classList.toggle('hidden', this.cov()));
   },
   plan() {
-    this.res = {};
-    const r = +$('cRadius').value;
-    for (const m of sel()) {
-      const t0 = performance.now();
-      let ok;
-      if (m === 0) ok = W.plan_coverage(sc.start.x, sc.start.y, r, +$('tool').value);
-      else {
-        setInput(sc.wps.flatMap(p => [p.x, p.y]));
-        ok = sc.wps.length ? W.plan_patrol(m - 1, sc.start.x, sc.start.y, r, $('closed').checked ? 1 : 0, sc.wps.length) : 0;
-      }
-      this.res[m] = { ok, m, ms: performance.now() - t0, path: ok ? buf(0) : [], aux: ok ? buf(1) : [], st: ok ? buf(3) : [] };
-    }
-    this.t0 = performance.now();
-    this.stats();
+    const p = { start: { ...sc.start }, radius: +$('cRadius').value, tool: +$('tool').value, wps: sc.wps.map(q => ({ ...q })), closed: $('closed').checked };
+    launch(this, 'clean', sel(), () => p, (m, r) => {
+      if (!r.ok) r.path = r.aux = r.st = new Float64Array(0);
+      this.res[m] = r; this.t0 = performance.now();
+    }, !this.dragging);
   },
   stats() {
     const rows = sel().map(m => this.res[m]).filter(Boolean);
     if (this.cov()) {
       const r = rows[0];
+      if (!r) { stats('⏳ planning the coverage…'); return; }
       table(['method', 'sweeps', 'length', 'covered'], [{ m: 0, cells: r.ok ? [short(0), r.st[1], `${r.st[0].toFixed(1)} m`, `${(r.st[2] * 100).toFixed(1)}%`] : [short(0), '—', '—', 'no plan'] }]);
       return;
     }
     const bl = best(rows.map(r => r.ok ? r.st[0] : null));
-    const out = rows.map(r => ({ m: r.m, cells: [short(r.m), r.ok ? fmt(r.st[0], 1, ' m', bl) : '<span class="bad">—</span>', r.ok ? Array.from(r.aux, i => i + 1).join('→') : '', `${r.ms.toFixed(0)} ms`] }));
+    const out = ordered(this, r => ({ m: r.m, cells: [short(r.m), r.ok ? fmt(r.st[0], 1, ' m', bl) : '<span class="bad">—</span>', r.ok ? Array.from(r.aux, i => i + 1).join('→') : '', `${r.ms.toFixed(0)} ms`] }), 4);
+    out.extra = timing(this);
     out.note = sc.wps.length ? 'Click the map to add waypoints; drag or erase them.' : '<span class="bad">click the map to add waypoints</span>';
     table(['method', 'length', 'order', 'time'], out);
   },
@@ -753,7 +859,7 @@ const cleanT = {
     const spd = +$('cSpeed').value * 0.4;
     const order = sel().filter(m => this.res[m]?.ok).sort((a, b) => (a === focus()) - (b === focus()));
     const lens = order.map(m => pathLen(this.res[m].path));
-    const d = raceT(now, this.t0, lens, spd / RACE_V);
+    const d = Object.keys(this.pend).length ? 0 : raceT(now, this.t0, lens, spd / RACE_V);
     for (const m of order) {
       const r = this.res[m], L = pathLen(r.path), pos = along(r.path, Math.min(1, d / L));
       if (m === 0) {
@@ -810,7 +916,7 @@ const armT = {
     ['PRM', 'Roadmap of random collision-free arm configurations, then a graph search.'],
   ],
   defaults: [0, 2],
-  res: {}, t0: 0, ikA: null, ikB: null,
+  res: {}, pend: {}, gen: 0, t0: 0, ikA: null, ikB: null,
   enter() { this.setup(); this.plan(); },
   setup() {
     this.L = LINKS[$('links').value];
@@ -821,29 +927,29 @@ const armT = {
     for (let i = 0; i < q.length; i++) { a += q[i]; x += this.L[i] * Math.cos(a); y += this.L[i] * Math.sin(a); pts.push(x, y); }
     return pts;
   },
-  run(a) {
-    const t0 = performance.now();
-    const st = W.arm_plan(a, sc.pick.x, sc.pick.y, sc.place.x, sc.place.y, +$('armIters').value, +$('armSeed').value);
-    const dof = this.L.length, ends = buf(4);
-    const r = { st, a, ms: performance.now() - t0, path: buf(0), edges: buf(2), stats: buf(3), qa: ends.slice(0, dof), qb: ends.slice(dof) };
-    // joint-space length of the smoothed path drives the animation speed
-    const n = r.path.length / dof; r.len = 0;
-    for (let i = 1; i < n; i++) { let d = 0; for (let j = 0; j < dof; j++) d += (r.path[i * dof + j] - r.path[(i - 1) * dof + j]) ** 2; r.len += Math.sqrt(d); }
-    return r;
-  },
   plan() {
-    this.res = {};
-    for (const a of sel()) this.res[a] = this.run(a);
+    const p = { links: this.L.slice(), pick: { ...sc.pick }, place: { ...sc.place }, iters: +$('armIters').value, seed: +$('armSeed').value };
     this.ikA = this.ikB = null;
-    this.t0 = performance.now();
-    this.stats();
+    const g = ++this.gen;
+    launch(this, 'arm', sel(), () => p, (a, r) => {
+      if (g !== this.gen) return; // P or D is being dragged
+      const dof = p.links.length;
+      if (dof !== this.L.length) return; // links changed meanwhile
+      if (r.ends) { r.qa = r.ends.slice(0, dof); r.qb = r.ends.slice(dof); }
+      r.st ??= 0;
+      // joint-space length of the smoothed path drives the animation speed
+      const n = r.path ? r.path.length / dof : 0; r.len = 0;
+      for (let i = 1; i < n; i++) { let d = 0; for (let j = 0; j < dof; j++) d += (r.path[i * dof + j] - r.path[(i - 1) * dof + j]) ** 2; r.len += Math.sqrt(d); }
+      this.res[a] = r; this.t0 = performance.now();
+    });
   },
   stats() {
     const rows = sel().map(a => this.res[a]).filter(Boolean);
-    const any = rows[0];
+    const any = rows.find(r => !r.failed);
     if (any && (any.st === 2 || any.st === 3)) { stats(`${any.st === 2 ? 'pick' : 'place'} point unreachable without collision ✗\n(move P / D or change the links)`); return; }
     const bs = best(rows.map(r => r.st === 1 ? r.stats[2] : null)), bt = best(rows.map(r => r.ms));
-    const out = rows.map(r => ({ m: r.a, cells: [short(r.a), r.st === 1 ? fmt(r.stats[2], 2, ' rad', bs) : '<span class="bad">no path</span>', `${r.stats[4] | 0}`, fmt(r.ms, 0, ' ms', bt)] }));
+    const out = ordered(this, r => ({ m: r.m, cells: [short(r.m), r.st === 1 ? fmt(r.stats[2], 2, ' rad', bs) : '<span class="bad">no path</span>', r.stats ? `${r.stats[4] | 0}` : '—', fmt(r.ms, 0, ' ms', bt)] }), 4);
+    out.extra = timing(this);
     out.note = 'Joint path = total joint motion after shortcutting. All arms move at the same joint speed.';
     table(['method', 'joint path', 'nodes', 'time'], out);
   },
@@ -885,7 +991,7 @@ const armT = {
       for (let k = 0; k <= 80; k++) { const p = this.fk(this.qAt(r, r.len * k / 80)); tr.push(p[p.length - 2], p[p.length - 1]); }
       polyline(tr, 2, colorOf(a), a === focus() ? 3 : 2, [5, 4]);
     }
-    const d = raceT(now, this.t0, order.map(a => this.res[a].len), 0.4);
+    const d = Object.keys(this.pend).length ? 0 : raceT(now, this.t0, order.map(a => this.res[a].len), 0.4);
     for (const a of order) {
       const r = this.res[a];
       const pts = this.drawArm(this.qAt(r, Math.min(d, r.len)), colorOf(a), a === focus() ? 1 : 0.6, a === focus() ? 9 : 6);
@@ -896,7 +1002,7 @@ const armT = {
   },
   handles() { return [sc.pick, sc.place]; },
   onDrag(h) {
-    this.res = {};
+    this.gen++; this.res = {}; this.pend = {}; this.batch = null; pool.cancel('arm:');
     const ok = W.arm_ik(h.x, h.y, 1);
     const q = ok ? Array.from(buf(0)) : null;
     if (h === sc.pick) this.ikA = q; else this.ikB = q;
@@ -1035,6 +1141,7 @@ function setTask(k) {
   nav.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.task === k));
   document.querySelectorAll('aside section').forEach(s => s.classList.toggle('hidden', s.dataset.for !== k));
   fillSelect($('env'), Object.entries(ENVS[k]).map(([v, e]) => [v, e.label]), choice[k].env);
+  $('parallel').parentElement.classList.toggle('hidden', !t.pend); // DWA and crowds step on the page
   $('help').innerHTML = t.help;
   $('legend').innerHTML = t.legend.map(([c, l]) => `<span class="sw" style="background:${c}"></span><span>${l}</span>`).join('');
   renderMethods(); writeHash();
@@ -1102,7 +1209,16 @@ $('planArm').onclick = () => armT.plan();
 $('replayArm').onclick = () => { armT.t0 = performance.now(); };
 
 new ResizeObserver(() => fit()).observe($('stage'));
-function frame(now) { T().draw(now); requestAnimationFrame(frame); }
+let lastStats = 0;
+function frame(now) {
+  const t = T();
+  t.draw(now);
+  // tick the ⏳ timers of methods still planning
+  if (t.pend && Object.keys(t.pend).length && now - lastStats > 200) { lastStats = now; t.stats(); }
+  requestAnimationFrame(frame);
+}
+$('parallel').onchange = e => pool.setLimit(e.target.checked ? THREADS : 1);
+if (!pool.local) $('threads').textContent = `${THREADS} Web Workers`;
 
 // deep link: #task/env/m1,m2,...  (old #dwa and #crowd links still work)
 const OLD = { dwa: 'local', crowd: 'multi' };

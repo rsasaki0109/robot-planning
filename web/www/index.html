@@ -46,6 +46,8 @@
   .legend { display: grid; grid-template-columns: 18px 1fr; gap: 4px 8px; align-items: center; font-size: 12.5px; color: var(--muted); }
   .sw { width: 18px; height: 4px; border-radius: 2px; }
   .hidden { display: none !important; }
+  label.par { display: block; margin-top: 8px; font-size: 13px; }
+  .wait { color: #6b7280; }
   .hint { text-transform: none; letter-spacing: 0; font-weight: 400; color: #9ca3af; }
   #methods { display: flex; flex-direction: column; gap: 2px; }
   label.m { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
@@ -87,6 +89,7 @@
     <h2>Methods to compare <span class="hint">tick several · click a name to focus</span></h2>
     <div id="methods"></div>
     <div class="btns"><button id="allMethods">Tick all</button><button id="oneMethod">Only the focused one</button></div>
+    <label class="par" title="Each ticked method plans in its own Web Worker with its own WebAssembly instance. Untick to run them one after another and compare the wall time."><input type="checkbox" id="parallel" checked> Plan in parallel <span class="hint">· <span id="threads"></span></span></label>
     <div class="about" id="about"></div>
 
     <h2>Edit</h2>

@@ -21,6 +21,14 @@ panel per method), with a results table per method. Deep links:
 
 Every map is editable (draw boxes and discs, erase); all ticked methods replan.
 
+The ticked methods plan **in parallel**: `www/worker.js` starts a pool of Web
+Workers (one per spare core, up to 8), each with its own instance of the wasm
+module the page compiled once, and `www/planners.js` runs one method per job.
+Results appear as each method finishes, and the table compares the wall time
+with the summed compute time (untick *Plan in parallel* to run them one after
+another). While a start or goal is dragged, only the newest request per method
+is kept. DWA and the multi-robot task step on the page itself.
+
 ```bash
 cd web
 cargo build --release --target wasm32-unknown-unknown
