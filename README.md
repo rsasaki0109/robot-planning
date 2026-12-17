@@ -11,8 +11,8 @@ different controllers.
 
 ![robo-planning hero](docs/media/hero.gif)
 
-**▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — tick several methods and compare them on the same course for six tasks (path planning, car parking, DWA among people, multi-robot, cleaning & patrol, robot arm), compiled to WebAssembly ([web/](web/)).
-同じコースで複数の手法を Web Worker で並列に計画し、同時に走らせて比べられます。障害物やスタート・ゴールも動かせます。
+**▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — tick several methods and compare them on the same course for seven tasks (path planning, car parking, DWA among people, multi-robot, cleaning & patrol, robot arm, 3D arm dynamics), compiled to WebAssembly ([web/](web/)).
+同じコースで複数の手法を Web Worker で並列に計画し、同時に走らせて比べられます。障害物やスタート・ゴールも動かせます。6軸アームの 3D 動力学シミュレーション（RNE）では、同じ軌道を PD・重力補償・RNE フィードフォワード・計算トルク法で追従させて比べられます。
 
 ## Gallery by task
 
@@ -47,6 +47,7 @@ cargo run --release --example planner_gallery                           # SVG fi
 | Parking / on-road manoeuvres | car-like | `dubins`, `reeds_shepp`, `hybrid_astar` | Dubins curves, Reeds-Shepp curves (forward and reverse), Hybrid A* with optional reversing and Dubins / Reeds-Shepp analytic expansion |
 | Fleets / crowds | many mobile robots | `multi_robot` | sampled reciprocal velocity obstacles (decentralised), prioritized space-time A* (centralised) |
 | Pick and place | planar serial arm | `arm` | FK, Jacobian, DLS IK, collision-aware IK, joint-space `StateSpace` |
+| Pick and place with dynamics | 6-axis spatial arm | `arm3d` | DH kinematics, recursive Newton-Euler (RNE) inverse dynamics, forward dynamics, 3D collision checking, PD / gravity-compensated / feed-forward / computed-torque control simulation |
 | Reactive local avoidance | diff drive | `dwa` | Dynamic Window Approach; `plan_with_movers` checks each rollout step against constant-velocity predictions of moving discs (people, carts) |
 | Turning paths into references | all | `trajectory` | cubic / arc-length splines, quintic polynomials, trapezoidal profiles, curvature- and accel-limited time-parameterisation, joint trajectories |
 | Benchmarks | all | `scenes` | warehouse (AMR), parking lot (car), forest (quadrotor x-z), arm work cell |

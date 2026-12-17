@@ -8,6 +8,7 @@
 //! | Any configuration space | [`sampling`] | RRT, RRT*, RRT-Connect, PRM, shortcut smoothing |
 //! | Car-like (minimum turning radius) | [`dubins`], [`hybrid_astar`] | Dubins curves, Hybrid A* |
 //! | Planar serial arm | [`arm`] | FK, analytic/numeric IK, joint-space collision checking |
+//! | Spatial 6-axis arm | [`arm3d`] | DH kinematics, recursive Newton-Euler dynamics, IK, 3D collision checking, PD / computed-torque simulation |
 //! | Differential drive, reactive | [`dwa`] | Dynamic Window Approach |
 //! | All | [`trajectory`] | cubic spline, quintic polynomial, trapezoidal profile, path time-parameterisation |
 //!
@@ -15,6 +16,7 @@
 //! seeded [`rng::Rng`]) and needs no renderer; [`svg`] writes plain SVG figures.
 
 pub mod arm;
+pub mod arm3d;
 pub mod coverage;
 pub mod docking;
 pub mod dubins;
