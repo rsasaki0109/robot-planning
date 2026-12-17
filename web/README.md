@@ -4,7 +4,7 @@ Browser playground for the planners in this crate, compiled to WebAssembly
 (no wasm-bindgen, no JavaScript build step): `src/lib.rs` exposes plain
 `extern "C"` functions, `www/index.html` draws on a canvas.
 
-Six tasks. Pick an environment, then tick several methods: they all run on
+Seven tasks. Pick an environment, then tick several methods: they all run on
 the **same course** and are drawn on top of each other in their own colours
 (robots race along the paths at equal speed; the multi-robot task shows one
 panel per method), with a results table per method. Deep links:
@@ -18,8 +18,16 @@ panel per method), with a results table per method. Deep links:
 | Multi-robot | RVO (decentralised), prioritized space-time A* (centralised) | open floor, pillar, doorway, warehouse, pillar grid |
 | Cleaning & patrol | boustrophedon coverage, patrol by nearest neighbour + 2-opt, patrol in click order | living room, office, warehouse, empty room |
 | Robot arm | RRT, RRT*, RRT-Connect, PRM in joint space (2-4 links) | pillar, shelf and box, clutter, low bar |
+| 3D arm dynamics | PD, PD + gravity compensation, RNE feed-forward + PD, computed torque (RNE), tracking one RRT-Connect plan of a 6-axis arm in a 1 kHz torque simulation | over a wall, table to shelf, through a window, fast swing, between spheres |
 
 Every map is editable (draw boxes and discs, erase); all ticked methods replan.
+
+The 3D task draws with a small perspective renderer on the 2D canvas (drag to
+orbit, wheel to zoom, drag P / D, Shift for height). Its dynamics are the
+crate's `arm3d` module: recursive Newton-Euler for inverse dynamics, the mass
+matrix from one RNE call per column, semi-implicit Euler at 1 kHz with torque
+limits. Payload, joint speed and bandwidth are adjustable, and the payload can
+be hidden from the controllers' model.
 
 The ticked methods plan **in parallel**: `www/worker.js` starts a pool of Web
 Workers (one per spare core, up to 8), each with its own instance of the wasm

@@ -6,6 +6,7 @@
 //! numbered `f64` output buffers (`buf_ptr` / `buf_len`).
 
 use robo_planning::arm::{ArmSpace, PlanarArm};
+use robo_planning::arm3d::{self, Arm3, Arm3Space, Controller, Obstacle3, SimConfig, V3};
 use robo_planning::dwa::{self, DwaConfig, MovingDisc};
 use robo_planning::geometry::path_length;
 use robo_planning::grid::{self, OccupancyGrid};
@@ -13,6 +14,7 @@ use robo_planning::hybrid_astar::{self, HybridAStarConfig};
 use robo_planning::multi_robot::{prioritized_plan, Agent, RvoConfig, RvoSim};
 use robo_planning::rng::Rng;
 use robo_planning::sampling::{self, Point2Space, SamplingConfig, SamplingResult, StateSpace, Tree};
+use robo_planning::trajectory::JointTrajectory;
 use robo_planning::{coverage, dubins, reeds_shepp, tour, Map2D, Obstacle, Pose2, Vec2};
 use std::cell::RefCell;
 
@@ -45,6 +47,8 @@ struct State {
     movers: Vec<MovingDisc>,
     crowd: Option<RvoSim>,
     arm: Option<PlanarArm>,
+    arm3: Arm3,
+    obs3: Vec<Obstacle3>,
 }
 
 thread_local! {
@@ -56,6 +60,8 @@ thread_local! {
         movers: Vec::new(),
         crowd: None,
         arm: None,
+        arm3: Arm3::six_axis(),
+        obs3: Vec::new(),
     });
 }
 
@@ -1014,6 +1020,240 @@ pub extern "C" fn arm_valid() -> u32 {
     })
 }
 
+// ------------------------------------------------------------------ 3D arm dynamics
+
+fn dir_opt(x: f64, y: f64, z: f64) -> Option<V3> {
+    let n = (x * x + y * y + z * z).sqrt();
+    (n > 1e-9).then(|| [x / n, y / n, z / n])
+}
+
+fn push_arm3(b: &mut Vec<f64>, arm: &Arm3, q: &[f64]) {
+    let k = arm.kinematics(q);
+    for p in k.o.iter().chain(std::iter::once(&k.tool)) {
+        b.extend_from_slice(p);
+    }
+}
+
+fn arm3_space(s: &State) -> Arm3Space<'_> {
+    Arm3Space {
+        arm: &s.arm3,
+        obstacles: &s.obs3,
+        margin: 0.01,
+    }
+}
+
+/// Sets the 3D obstacles from the input buffer: `n` records of
+/// `[kind, a, b, c, d, e, f]`, kind 0 = box `min, max`, 1 = sphere `centre, r`.
+#[no_mangle]
+pub extern "C" fn arm3_obstacles(n: u32) {
+    with(|s| {
+        s.obs3 = (0..n as usize)
+            .filter_map(|i| {
+                let r = s.input.get(i * 7..i * 7 + 7)?;
+                Some(if r[0] == 0.0 {
+                    Obstacle3::Box {
+                        min: [r[1], r[2], r[3]],
+                        max: [r[4], r[5], r[6]],
+                    }
+                } else {
+                    Obstacle3::Sphere {
+                        c: [r[1], r[2], r[3]],
+                        r: r[4],
+                    }
+                })
+            })
+            .collect();
+    })
+}
+
+/// Joint origins and tool point (`(dof + 2) × xyz`, buffer 0) of the joint
+/// angles in the input buffer. Returns the clearance in mm (negative: collision).
+#[no_mangle]
+pub extern "C" fn arm3_fk() -> f64 {
+    with(|s| {
+        clear_bufs(s);
+        let q: Vec<f64> = s.input.iter().take(s.arm3.dof()).copied().collect();
+        if q.len() < s.arm3.dof() {
+            return 0.0;
+        }
+        let mut b = Vec::new();
+        push_arm3(&mut b, &s.arm3, &q);
+        s.bufs[0] = b;
+        arm3_space(s).clearance(&q) * 1000.0
+    })
+}
+
+/// Collision-free IK with the tool at `(x, y, z)` pointing along `(dx, dy, dz)`
+/// (zero: any direction). Buffer 0 joint angles, buffer 1 arm points.
+#[no_mangle]
+pub extern "C" fn arm3_ik(x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64, seed: u32) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let Some(q) = arm3_space(s).ik_valid([x, y, z], dir_opt(dx, dy, dz), 48, seed as u64) else {
+            return 0;
+        };
+        let mut b = Vec::new();
+        push_arm3(&mut b, &s.arm3, &q);
+        s.bufs[0] = q;
+        s.bufs[1] = b;
+        1
+    })
+}
+
+/// Plans a collision-free joint path between two tool targets with
+/// RRT-Connect and shortcutting. Buffers: 0 via points (`k × dof`), 2 tree
+/// edges as tool positions (`x y z x y z`), 3 `[dof, raw cost, smoothed cost,
+/// iterations, nodes]`, 4 `q_pick ++ q_place`. Returns 1 found, 0 no path,
+/// 2 pick unreachable, 3 place unreachable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn arm3_plan(
+    px: f64,
+    py: f64,
+    pz: f64,
+    pdx: f64,
+    pdy: f64,
+    pdz: f64,
+    gx: f64,
+    gy: f64,
+    gz: f64,
+    gdx: f64,
+    gdy: f64,
+    gdz: f64,
+    iters: u32,
+    seed: u32,
+) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let sp = arm3_space(s);
+        let Some(qa) = sp.ik_valid([px, py, pz], dir_opt(pdx, pdy, pdz), 48, 1) else {
+            return 2;
+        };
+        let Some(qb) = sp.ik_valid([gx, gy, gz], dir_opt(gdx, gdy, gdz), 48, 2) else {
+            return 3;
+        };
+        let cfg = SamplingConfig {
+            step: 0.3,
+            goal_bias: 0.1,
+            max_iters: (iters as usize).clamp(100, 50_000),
+            goal_tolerance: 0.05,
+            seed: seed as u64,
+        };
+        let r = sampling::rrt_connect(&sp, &qa, &qb, &cfg);
+        let mut edges = Vec::new();
+        let mut nodes = 0;
+        for t in &r.trees {
+            nodes += t.nodes.len();
+            for (a, b) in t.edges().iter().take(4000) {
+                edges.extend_from_slice(&s.arm3.kinematics(a).tool);
+                edges.extend_from_slice(&s.arm3.kinematics(b).tool);
+            }
+        }
+        let dof = s.arm3.dof() as f64;
+        let found = r.found();
+        let (path, raw, smooth) = if found {
+            let p = sampling::shortcut(&sp, &r.path, 300, seed as u64 + 7);
+            let c = sampling::path_cost(&sp, &p);
+            (p, r.cost, c)
+        } else {
+            (Vec::new(), 0.0, 0.0)
+        };
+        s.bufs[2] = edges;
+        s.bufs[3] = vec![dof, raw, smooth, r.iterations as f64, nodes as f64];
+        s.bufs[4] = [qa, qb].concat();
+        s.bufs[0] = path.concat();
+        found as u32
+    })
+}
+
+/// Simulates the arm tracking the via points in the input buffer (`n × dof`)
+/// with `controller` (0 PD, 1 PD + gravity, 2 RNE feed-forward + PD,
+/// 3 computed torque). The reference is a rest-to-rest quintic per segment at
+/// `speed` rad/s peak joint velocity. The plant carries `payload` kg; the
+/// controller's model assumes `model_payload` kg.
+///
+/// Buffers per recorded frame (100 Hz): 0 actual arm points, 1 reference arm
+/// points (`(dof + 2) × xyz` each), 2 torques (`dof`), 4 tool error [m];
+/// 3 `[duration, frames, max err, rms err, final err, peak |τ|/τmax,
+/// energy J, saturated fraction, min clearance m, reference duration]`,
+/// 5 torque limits.
+#[no_mangle]
+pub extern "C" fn arm3_sim(controller: u32, n: u32, speed: f64, payload: f64, model_payload: f64, omega_n: f64) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let dof = s.arm3.dof();
+        let wps: Vec<Vec<f64>> = s
+            .input
+            .chunks(dof)
+            .take(n as usize)
+            .filter(|c| c.len() == dof)
+            .map(|c| c.to_vec())
+            .collect();
+        if wps.is_empty() {
+            return 0;
+        }
+        let mut plant = s.arm3.clone();
+        plant.payload_kg = payload.max(0.0);
+        let mut model = s.arm3.clone();
+        model.payload_kg = model_payload.max(0.0);
+        let speed = speed.clamp(0.1, 6.0);
+        let traj = JointTrajectory::new(wps, speed, speed * 2.5);
+        let cfg = SimConfig {
+            controller: match controller {
+                0 => Controller::Pd,
+                1 => Controller::PdGravity,
+                2 => Controller::FeedForward,
+                _ => Controller::ComputedTorque,
+            },
+            omega_n: omega_n.clamp(2.0, 60.0),
+            ..SimConfig::default()
+        };
+        let res = arm3d::simulate(&plant, &model, &traj, &cfg);
+        let sp = Arm3Space {
+            arm: &plant,
+            obstacles: &s.obs3,
+            margin: 0.0,
+        };
+        let (mut act, mut refp, mut tau, mut err) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut max_e, mut sum_e2, mut peak, mut min_c) = (0.0f64, 0.0, 0.0f64, f64::INFINITY);
+        for f in &res.frames {
+            push_arm3(&mut act, &plant, &f.q);
+            push_arm3(&mut refp, &plant, &f.q_ref);
+            tau.extend_from_slice(&f.tau);
+            let e = arm3d::norm({
+                let (a, b) = (plant.kinematics(&f.q).tool, plant.kinematics(&f.q_ref).tool);
+                [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+            });
+            err.push(e);
+            max_e = max_e.max(e);
+            sum_e2 += e * e;
+            for (t, l) in f.tau.iter().zip(&plant.links) {
+                peak = peak.max(t.abs() / l.tau_max);
+            }
+            min_c = min_c.min(sp.clearance(&f.q));
+        }
+        let nf = res.frames.len().max(1) as f64;
+        s.bufs[3] = vec![
+            res.frames.last().map_or(0.0, |f| f.t_s),
+            res.frames.len() as f64,
+            max_e,
+            (sum_e2 / nf).sqrt(),
+            *err.last().unwrap_or(&0.0),
+            peak,
+            res.energy_j,
+            res.saturated_frac,
+            min_c,
+            traj.duration_s(),
+        ];
+        s.bufs[5] = plant.links.iter().map(|l| l.tau_max).collect();
+        s.bufs[0] = act;
+        s.bufs[1] = refp;
+        s.bufs[2] = tau;
+        s.bufs[4] = err;
+        1
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1141,5 +1381,27 @@ mod tests {
             );
             assert_eq!(read(0).len() % 3, 0);
         }
+    }
+
+    #[test]
+    fn arm3_dynamics_bindings() {
+        // a wall between pick and place
+        with(|s| s.input = vec![0.0, 0.25, -0.04, 0.0, 0.95, 0.04, 0.55]);
+        arm3_obstacles(1);
+        let st = arm3_plan(
+            0.55, -0.35, 0.15, 0.0, 0.0, -1.0, 0.55, 0.35, 0.15, 0.0, 0.0, -1.0, 4000, 1,
+        );
+        assert_eq!(st, 1);
+        let wps = with(|s| s.bufs[0].clone());
+        let mut max_err = vec![];
+        for c in 0..4 {
+            with(|s| s.input = wps.clone());
+            assert_eq!(arm3_sim(c, (wps.len() / 6) as u32, 1.5, 1.0, 1.0, 15.0), 1);
+            let st = with(|s| s.bufs[3].clone());
+            max_err.push(st[2]);
+        }
+        // PD sags, gravity compensation helps, the model-based controllers track
+        assert!(max_err[0] > max_err[1] && max_err[1] > max_err[3], "{max_err:?}");
+        assert!(max_err[2] < 0.02 && max_err[3] < 0.01, "{max_err:?}");
     }
 }

@@ -156,6 +156,11 @@ const pathLen = pts => { let l = 0; for (let i = 2; i < pts.length; i += 2) l +=
 const R = (x0, y0, x1, y1) => ({ k: 'rect', x0: Math.min(x0, x1), y0: Math.min(y0, y1), x1: Math.max(x0, x1), y1: Math.max(y0, y1) });
 const D = (x, y, r) => ({ k: 'circle', x, y, r });
 const P = (x, y, th = 0) => ({ x, y, th });
+// 3D scenes: boxes, spheres and tool targets (position + tool axis; default pointing down)
+const B = (x0, y0, z0, x1, y1, z1) => ({ k: 'box', min: [x0, y0, z0], max: [x1, y1, z1] });
+const S3 = (x, y, z, r) => ({ k: 'sph', c: [x, y, z], r });
+const T3 = (x, y, z, dir = [0, 0, -1]) => ({ x, y, z, dir });
+const dynScene = (obs3, pick, place) => ({ world: { x0: -1, y0: -1, x1: 1, y1: 1 }, obs: [], obs3, pick, place });
 function forestObs(w, h, n, seed, keep) {
   seedRng = seed; const obs = [];
   for (let tries = 0; obs.length < n && tries < 4000; tries++) {
@@ -236,6 +241,26 @@ const ENVS = {
     office: { label: 'Office rooms', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, obs: officeObs(), start: P(0.6, 0.6), wps: [P(2, 10.5), P(6.5, 10.5), P(10, 10.5), P(14, 10.5), P(18.5, 10.5), P(18.5, 1), P(14, 6), P(10, 2), P(5, 3.5)] }) },
     warehouse: { label: 'Warehouse aisles', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, obs: [R(3.5, 0, 4.7, 8), R(7, 4, 8.2, 12), R(10.5, 0, 11.7, 8), R(14, 4, 15.2, 12)], start: P(1, 1), wps: [P(2.5, 10.5), P(6, 1), P(9.5, 11), P(13, 1), P(17.5, 11), P(18.5, 1)] }) },
     empty: { label: 'Empty room', build: () => ({ world: { x0: 0, y0: 0, x1: 10, y1: 8 }, obs: [], start: P(0.6, 0.6), wps: [P(9, 7), P(2, 6), P(8, 2), P(5, 4)] }) },
+  },
+  dyn: {
+    wall: { label: 'Over a wall', build: () => dynScene([B(0.25, -0.04, 0, 0.95, 0.04, 0.55)], T3(0.55, -0.35, 0.15), T3(0.55, 0.35, 0.15)) },
+    shelf: {
+      label: 'Table to shelf', build: () => dynScene([
+        B(0.35, -0.8, 0, 0.85, -0.3, 0.3), // table
+        B(-0.29, 0.55, 0.38, 0.39, 0.89, 0.42), B(-0.29, 0.55, 0.8, 0.39, 0.89, 0.84), // shelf boards
+        B(-0.29, 0.55, 0, -0.25, 0.89, 0.84), B(0.35, 0.55, 0, 0.39, 0.89, 0.84), B(-0.29, 0.85, 0, 0.39, 0.89, 0.84),
+      ], T3(0.6, -0.55, 0.42), T3(0.05, 0.7, 0.56, [0, 1, 0])),
+    },
+    window: {
+      label: 'Through a window', build: () => dynScene([
+        B(0.55, -0.7, 0, 0.6, -0.25, 1.0), B(0.55, 0.25, 0, 0.6, 0.7, 1.0), B(0.55, -0.25, 0, 0.6, 0.25, 0.28), B(0.55, -0.25, 0.75, 0.6, 0.25, 1.0),
+      ], T3(0.25, -0.5, 0.1), T3(0.85, 0, 0.5, [1, 0, 0])),
+    },
+    swing: { label: 'Fast swing (open)', build: () => dynScene([], T3(0.65, -0.45, 0.15), T3(-0.5, 0.5, 0.35)) },
+    clutter: {
+      label: 'Between spheres', build: () => dynScene([S3(0.45, 0.0, 0.45, 0.16), S3(0.1, 0.5, 0.85, 0.12), S3(0.15, -0.45, 0.6, 0.12), B(0.5, -0.12, 0, 0.62, 0.1, 0.25)],
+        T3(0.6, -0.4, 0.12), T3(0.5, 0.45, 0.12)),
+    },
   },
   arm: {
     pillar: { label: 'Pillar between pick and place', build: () => ({ world: { x0: -2.6, y0: -0.6, x1: 2.6, y1: 2.6 }, obs: [R(-0.25, 1.35, 0.25, 2.6), R(-2.6, -0.6, 2.6, -0.3), D(1.05, 1.45, 0.18)], pick: P(1.7, 0.3), place: P(-1.6, 0.6) }) },
@@ -1015,7 +1040,317 @@ const armT = {
   legend: [[C.start, 'pick configuration'], [C.goal, 'place configuration'], ['#f59e0b', 'part in the gripper']],
 };
 
-const TASKS = { path: pathT, car: carT, local: localT, multi: multiT, clean: cleanT, arm: armT };
+
+// ------------------------------------------------------------------ 3D view
+// A small perspective renderer on the 2D canvas: orbit camera, painter's
+// algorithm over boxes, spheres and capsules, shaded by one directional light.
+const v3 = {
+  sub: (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]],
+  add: (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]],
+  k: (a, s) => [a[0] * s, a[1] * s, a[2] * s],
+  dot: (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2],
+  cross: (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+  unit: a => { const n = Math.hypot(...a) || 1; return [a[0] / n, a[1] / n, a[2] / n]; },
+};
+const cam = { yaw: -0.75, pitch: 0.42, dist: 3.1, at: [0.15, 0.05, 0.4] };
+const LIGHT = v3.unit([0.35, -0.5, 0.8]);
+let C3 = null;
+function setCam(w, h) {
+  const cp = Math.cos(cam.pitch);
+  const eye = v3.add(cam.at, [cam.dist * cp * Math.cos(cam.yaw), cam.dist * cp * Math.sin(cam.yaw), cam.dist * Math.sin(cam.pitch)]);
+  const f = v3.unit(v3.sub(cam.at, eye)), r = v3.unit(v3.cross(f, [0, 0, 1])), u = v3.cross(r, f);
+  C3 = { eye, f, r, u, F: Math.min(h, w * 1.2) / (2 * Math.tan(0.42)), cx: w / 2, cy: h / 2 };
+}
+function P3(p) {
+  const d = v3.sub(p, C3.eye), z = v3.dot(d, C3.f);
+  return { x: C3.cx + C3.F * v3.dot(d, C3.r) / z, y: C3.cy - C3.F * v3.dot(d, C3.u) / z, z };
+}
+// point where the pixel's ray meets the horizontal plane at height zh
+function rayToPlane(px, py, zh) {
+  const d = v3.add(C3.f, v3.add(v3.k(C3.r, (px - C3.cx) / C3.F), v3.k(C3.u, -(py - C3.cy) / C3.F)));
+  if (Math.abs(d[2]) < 1e-6) return null;
+  const t = (zh - C3.eye[2]) / d[2];
+  return t > 0 ? v3.add(C3.eye, v3.k(d, t)) : null;
+}
+const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
+const shadeCol = (c, k, a = 1) => `rgba(${c.map(v => Math.min(255, v * k) | 0).join(',')},${a})`;
+let prims = [];
+const addPrim = (z, f) => { if (z > 0.05) prims.push({ z, f }); };
+function flushPrims() { prims.sort((a, b) => b.z - a.z); for (const p of prims) p.f(); prims = []; ctx.globalAlpha = 1; }
+function line3(a, b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
+function box3(o, col = '#8a93a8') {
+  const [x0, y0, z0] = o.min, [x1, y1, z1] = o.max, c = rgb(col);
+  const faces = [
+    [[0, 0, -1], [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]]], [[0, 0, 1], [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]],
+    [[-1, 0, 0], [[x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1]]], [[1, 0, 0], [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]]],
+    [[0, -1, 0], [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]], [[0, 1, 0], [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]]],
+  ];
+  for (const [n, q] of faces) {
+    const ctr = v3.k(q.reduce((a, b) => v3.add(a, b)), 0.25);
+    if (v3.dot(n, v3.sub(ctr, C3.eye)) >= 0) continue; // back face
+    const pts = q.map(P3), k = 0.62 + 0.38 * Math.max(0, v3.dot(n, LIGHT));
+    addPrim(P3(ctr).z + 0.02, () => {
+      ctx.beginPath(); pts.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))); ctx.closePath();
+      ctx.fillStyle = shadeCol(c, k); ctx.fill(); ctx.strokeStyle = shadeCol(c, 0.7); ctx.lineWidth = 1; ctx.stroke();
+    });
+  }
+}
+function sphere3(c3, r, col, alpha = 1) {
+  const p = P3(c3), R = r * C3.F / p.z, c = rgb(col);
+  addPrim(p.z, () => {
+    const g = ctx.createRadialGradient(p.x - R * 0.35, p.y - R * 0.4, R * 0.1, p.x, p.y, R);
+    g.addColorStop(0, shadeCol(c, 1.35, alpha)); g.addColorStop(1, shadeCol(c, 0.65, alpha));
+    ctx.beginPath(); ctx.arc(p.x, p.y, R, 0, 2 * PI); ctx.fillStyle = g; ctx.fill();
+  });
+}
+function capsule3(a3, b3, r, col, alpha = 1) {
+  const a = P3(a3), b = P3(b3), z = (a.z + b.z) / 2, c = rgb(col);
+  if (a.z < 0.05 || b.z < 0.05) return;
+  const w = 2 * r * C3.F / z;
+  addPrim(z, () => {
+    ctx.globalAlpha = alpha; ctx.lineCap = 'round';
+    ctx.strokeStyle = shadeCol(c, 0.8); ctx.lineWidth = w; line3(a, b);
+    // highlight stripe on the lit (upper) side
+    let nx = -(b.y - a.y), ny = b.x - a.x; const nl = Math.hypot(nx, ny) || 1; nx /= nl; ny /= nl;
+    if (ny > 0) { nx = -nx; ny = -ny; }
+    const o = w * 0.2;
+    ctx.strokeStyle = shadeCol(c, 1.3); ctx.lineWidth = w * 0.3;
+    line3({ x: a.x + nx * o, y: a.y + ny * o }, { x: b.x + nx * o, y: b.y + ny * o });
+    ctx.globalAlpha = 1;
+  });
+}
+const ARM_R = [0.09, 0.06, 0.06, 0.05, 0.045, 0.04, 0.03];
+// arm points: 8 xyz triples (base, 6 joint frames, tool point)
+function arm3(pts, off, col, alpha, payload) {
+  const p = i => [pts[off + 3 * i], pts[off + 3 * i + 1], pts[off + 3 * i + 2]];
+  for (let i = 0; i < 7; i++) capsule3(p(i), p(i + 1), ARM_R[i], i === 0 ? '#5b6475' : col, alpha);
+  for (const i of [1, 2, 3, 5]) sphere3(p(i), ARM_R[Math.min(i, 5)] * 1.05, '#3b4252', alpha);
+  sphere3(p(7), payload > 0 ? 0.03 + 0.012 * payload : 0.035, payload > 0 ? '#f59e0b' : '#94a3b8', alpha);
+}
+function armShadow(pts, off) {
+  ctx.strokeStyle = 'rgba(30,35,50,0.06)'; ctx.lineCap = 'round';
+  for (let i = 1; i < 7; i++) {
+    const a = P3([pts[off + 3 * i], pts[off + 3 * i + 1], 0]), b = P3([pts[off + 3 * i + 3], pts[off + 3 * i + 4], 0]);
+    ctx.lineWidth = 2 * ARM_R[i] * C3.F / ((a.z + b.z) / 2); line3(a, b);
+  }
+}
+function floor3() {
+  const S = 1.2, c = [[-S, -S, 0], [S, -S, 0], [S, S, 0], [-S, S, 0]].map(P3);
+  ctx.beginPath(); c.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))); ctx.closePath();
+  ctx.fillStyle = '#fbfaf7'; ctx.fill();
+  for (let v = -S; v <= S + 1e-9; v += 0.1) {
+    const major = Math.abs(v * 2 - Math.round(v * 2)) < 1e-6;
+    ctx.strokeStyle = major ? '#e2dfd6' : '#efede6'; ctx.lineWidth = 1;
+    line3(P3([v, -S, 0]), P3([v, S, 0])); line3(P3([-S, v, 0]), P3([S, v, 0]));
+  }
+  // x / y axes from the base
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(220,38,38,0.5)'; line3(P3([0, 0, 0]), P3([0.3, 0, 0]));
+  ctx.strokeStyle = 'rgba(22,163,74,0.5)'; line3(P3([0, 0, 0]), P3([0, 0.3, 0]));
+}
+// little time plot in pixel coordinates
+function plot(x, y, w, h, title, series, tMax, yMin, yMax, tNow, hlines = []) {
+  ctx.fillStyle = '#fff'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = '#e5e7eb'; ctx.lineWidth = 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  const px = t => x + 34 + (w - 42) * t / tMax, py = v => y + h - 16 - (h - 44) * (v - yMin) / (yMax - yMin || 1);
+  ctx.fillStyle = '#6b7280'; ctx.font = '11px system-ui'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillText(title, x + 8, y + 5);
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (const v of [yMin, (yMin + yMax) / 2, yMax]) { ctx.fillText(Math.abs(v) >= 10 ? v.toFixed(0) : v.toFixed(1), x + 30, py(v)); ctx.strokeStyle = '#f1f1f1'; line3({ x: px(0), y: py(v) }, { x: px(tMax), y: py(v) }); }
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (let t = 0; t <= tMax; t += tMax > 6 ? 2 : 1) ctx.fillText(`${t}s`, px(t), y + h - 13);
+  ctx.setLineDash([4, 3]); ctx.strokeStyle = 'rgba(220,38,38,0.6)';
+  for (const v of hlines) line3({ x: px(0), y: py(v) }, { x: px(tMax), y: py(v) });
+  ctx.setLineDash([]);
+  for (const s of series) {
+    ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 1.5; ctx.beginPath();
+    const n = s.data.length / s.stride;
+    for (let i = 0; i < n; i++) { const X_ = px(i * 0.01), Y_ = py(Math.max(yMin, Math.min(yMax, s.data[i * s.stride + s.off]))); i ? ctx.lineTo(X_, Y_) : ctx.moveTo(X_, Y_); }
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#1d2433'; ctx.lineWidth = 1; line3({ x: px(tNow), y: y + 24 }, { x: px(tNow), y: y + h - 16 });
+}
+
+// ------------------------------------------------------------------ 3D ARM DYNAMICS task
+const dynT = {
+  label: '3D arm dynamics',
+  noEdit: true,
+  methods: [
+    ['PD (independent joints)', 'Each joint is a spring-damper towards the reference: τ = Kp e + Kd ė. Nothing holds the arm up against gravity, so it sags and lags.', 'PD'],
+    ['PD + gravity compensation', 'Adds the gravity torques g(q), computed by RNE with q̇ = q̈ = 0: no sag at rest, but inertial and Coriolis forces still make it lag on fast moves.', 'PD + g(q)'],
+    ['RNE feed-forward + PD', 'τ = RNE(q_d, q̇_d, q̈_d) + Kp e + Kd ė: recursive Newton-Euler gives the torques the reference motion needs; PD corrects the rest.', 'FF + PD'],
+    ['Computed torque (RNE)', 'τ = M(q)(q̈_d + Kp e + Kd ė) + C(q,q̇)q̇ + g(q), in one RNE call at the measured state: every joint becomes a decoupled linear system.', 'Computed torque'],
+  ],
+  defaults: [0, 1, 3],
+  res: {}, pend: {}, ref: null, gen: 0, t0: 0, ghost: null, drag: null,
+  enter() { this.setObs(); this.replan(); },
+  setObs() {
+    setInput(sc.obs3.flatMap(o => o.k === 'box' ? [0, ...o.min, ...o.max] : [1, ...o.c, o.r, 0, 0]));
+    W.arm3_obstacles(sc.obs3.length);
+  },
+  replan() {
+    const g = ++this.gen;
+    this.ref = null; this.res = {}; this.pend = {}; this.batch = null; this.ghost = null;
+    pool.cancel('dyn:');
+    this.planning = performance.now();
+    const job = { kind: 'dynplan', obs3: sc.obs3, pick: { ...sc.pick }, place: { ...sc.place }, iters: +$('dIters').value, seed: +$('dSeed').value };
+    pool.request('dynplan', job, (r, ms) => {
+      if (g !== this.gen || TASKS[task] !== this) return;
+      this.planning = null;
+      this.ref = r ? { ...r, ms } : { st: 0, ms };
+      if (this.ref.st === 1) {
+        // pose at the pick point, shown until the simulations arrive
+        setInput(Array.from(r.ends.slice(0, 6))); W.arm3_fk(); this.ref.startPts = buf(0);
+        this.sim();
+      } else this.stats();
+    });
+    this.stats();
+  },
+  sim() {
+    if (!this.ref) return;
+    if (this.ref.st !== 1) { this.stats(); return; }
+    const load = +$('dLoad').value;
+    const p = { obs3: sc.obs3, wps: Array.from(this.ref.wps), n: this.ref.wps.length / 6, speed: +$('dSpeed').value, payload: load, model: $('dKnown').checked ? load : 0, wn: +$('dWn').value };
+    launch(this, 'dyn', sel(), () => p, (m, r) => { this.res[m] = r; this.t0 = performance.now(); });
+  },
+  stats() {
+    if (this.drag?.h) { stats(this.ghost ? 'release to plan…' : 'no collision-free IK here ✗'); return; }
+    if (this.planning) { stats('⏳ planning the motion: RRT-Connect in the 6-D joint space…'); return; }
+    const ref = this.ref;
+    if (!ref) return;
+    if (ref.st !== 1) {
+      stats(ref.st === 2 ? 'pick pose unreachable ✗ (move P)' : ref.st === 3 ? 'place pose unreachable ✗ (move D)' : 'no collision-free path found ✗\ntry more iterations or another seed');
+      return;
+    }
+    const rows = sel().map(m => this.res[m]).filter(r => r && !r.failed);
+    const be = best(rows.map(r => r.st[2] * 1000)), bf = best(rows.map(r => r.st[4] * 1000)), bw = best(rows.map(r => r.st[6]));
+    const out = ordered(this, r => ({
+      m: r.m, cells: r.failed ? [short(r.m), '<span class="bad">error</span>', '', '', '', ''] : [short(r.m), fmt(r.st[2] * 1000, 1, ' mm', be), fmt(r.st[4] * 1000, 1, ' mm', bf),
+        `${(r.st[5] * 100).toFixed(0)}%${r.st[7] > 0.001 ? ' <span class="bad">sat</span>' : ''}`, fmt(r.st[6], 0, ' J', bw), r.st[8] < 0 ? '<span class="bad">hit ✗</span>' : '✓'],
+    }), 6);
+    const load = +$('dLoad').value;
+    out.note = `Reference: ${ref.wps.length / 6} via points from RRT-Connect (${ref.ms.toFixed(0)} ms), quintic segments. ` +
+      `Error = tool position vs reference; peak τ = largest |τ| / limit; work = ∫Σ|τ q̇| dt. Payload ${load} kg${$('dKnown').checked || !load ? '' : ', <b>unknown</b> to the controllers'}.`;
+    out.extra = timing(this);
+    table(['method', 'max err', 'final', 'peak τ', 'work', 'clear'], out);
+  },
+  frameAt(now, r) {
+    const nf = r.st[1], dur = nf * 0.01;
+    const t = ((now - this.t0) / 1000 * +$('dPlay').value) % (dur + 1.0);
+    return Math.min(nf - 1, Math.floor(t / 0.01));
+  },
+  draw(now) {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const Wc = cv.width / dpr, H = cv.height / dpr, plotH = Math.max(120, Math.min(200, H * 0.28)), h3 = H - plotH;
+    ctx.fillStyle = '#f4f3ef'; ctx.fillRect(0, 0, Wc, H);
+    setCam(Wc, h3);
+    ctx.save(); ctx.beginPath(); ctx.rect(0, 0, Wc, h3); ctx.clip();
+    floor3();
+    const order = sel().filter(m => this.res[m]?.ok && !this.res[m].failed).sort((a, b) => (a === focus()) - (b === focus()));
+    const load = +$('dLoad').value;
+    const any = order.length ? this.res[order[0]] : null;
+    const fi = any ? this.frameAt(now, any) : 0;
+    for (const m of order) armShadow(this.res[m].act, fi * 24);
+    // search tree of the planner, in tool positions
+    if (this.ref?.edges?.length && !any) {
+      const e = this.ref.edges; ctx.strokeStyle = 'rgba(100,116,139,0.25)'; ctx.lineWidth = 1;
+      for (let i = 0; i < e.length; i += 6) line3(P3([e[i], e[i + 1], e[i + 2]]), P3([e[i + 3], e[i + 4], e[i + 5]]));
+    }
+    for (const o of sc.obs3) o.k === 'box' ? box3(o) : sphere3(o.c, o.r, '#8a93a8');
+    if (any) {
+      // reference tool path (dashed) and each controller's tool trace so far
+      const rp = any.ref, nf = any.st[1];
+      for (let i = 1; i < nf; i += 2) {
+        const a = P3([rp[(i - 1) * 24 + 21], rp[(i - 1) * 24 + 22], rp[(i - 1) * 24 + 23]]), b = P3([rp[i * 24 + 21], rp[i * 24 + 22], rp[i * 24 + 23]]);
+        addPrim((a.z + b.z) / 2, () => { ctx.strokeStyle = 'rgba(29,36,51,0.45)'; ctx.lineWidth = 1.5; line3(a, b); });
+      }
+      for (const m of order) {
+        const ap = this.res[m].act, col = colorOf(m);
+        for (let i = 1; i <= fi; i++) {
+          const a = P3([ap[(i - 1) * 24 + 21], ap[(i - 1) * 24 + 22], ap[(i - 1) * 24 + 23]]), b = P3([ap[i * 24 + 21], ap[i * 24 + 22], ap[i * 24 + 23]]);
+          addPrim((a.z + b.z) / 2 - 0.01, () => { ctx.strokeStyle = col; ctx.lineWidth = m === focus() ? 2.5 : 1.5; line3(a, b); });
+        }
+        arm3(ap, fi * 24, col, m === focus() ? 1 : 0.5, load);
+      }
+      // ghost of the reference pose
+      arm3(rp, fi * 24, '#cbd5e1', 0.22, 0);
+    } else if (this.ghost) arm3(this.ghost, 0, this.ghostOk ? '#94a3b8' : '#dc2626', 0.6, load);
+    else if (this.ref?.startPts) arm3(this.ref.startPts, 0, colorOf(focus()), 0.8, load);
+    flushPrims();
+    for (const [p, c, l] of [[sc.pick, C.start, 'P'], [sc.place, C.goal, 'D']]) {
+      const q = P3([p.x, p.y, p.z]), f = P3([p.x, p.y, 0]), d = P3(v3.sub([p.x, p.y, p.z], v3.k(p.dir, 0.16)));
+      ctx.setLineDash([3, 3]); ctx.strokeStyle = c; ctx.lineWidth = 1.2; line3(q, f); ctx.setLineDash([]);
+      ctx.lineWidth = 3; ctx.globalAlpha = 0.6; line3(d, q); ctx.globalAlpha = 1;
+      ctx.beginPath(); ctx.arc(q.x, q.y, 9, 0, 2 * PI); ctx.fillStyle = c; ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5; ctx.stroke();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 11px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(l, q.x, q.y + 0.5);
+    }
+    ctx.restore();
+    // plots: tool error and shoulder torque over time
+    ctx.fillStyle = '#f4f3ef'; ctx.fillRect(0, h3, Wc, plotH);
+    if (any) {
+      const tMax = Math.ceil(any.st[1] * 0.01), half = (Wc - 24) / 2;
+      const eMax = Math.max(5, ...order.map(m => this.res[m].st[2] * 1000)) * 1.05;
+      plot(8, h3 + 4, half, plotH - 10, 'tool position error [mm]', order.map(m => ({ data: this.res[m].err.map(v => v * 1000), stride: 1, off: 0, color: colorOf(m), width: m === focus() ? 2.2 : 1.3 })), tMax, 0, eMax, fi * 0.01);
+      // shoulder torque; the y range follows the data, the limit shows when it is near
+      const lim = any.lim[1];
+      let lo = 0, hi = 0;
+      for (const m of order) { const t = this.res[m].tau; for (let i = 1; i < t.length; i += 6) { lo = Math.min(lo, t[i]); hi = Math.max(hi, t[i]); } }
+      const pad = Math.max(5, (hi - lo) * 0.15);
+      lo = Math.max(-lim * 1.05, lo - pad); hi = Math.min(lim * 1.05, hi + pad);
+      plot(16 + half, h3 + 4, half, plotH - 10, `shoulder torque τ₂ [N·m] · limit ±${lim.toFixed(0)}`, order.map(m => ({ data: this.res[m].tau, stride: 6, off: 1, color: colorOf(m), width: m === focus() ? 2.2 : 1.3 })), tMax, lo, hi, fi * 0.01, [lim, -lim].filter(v => v >= lo && v <= hi));
+    }
+  },
+  handles() { return []; },
+  pointer(type, e) {
+    const r = cv.getBoundingClientRect(), px = e.clientX - r.left, py = e.clientY - r.top;
+    const hit = () => [sc.pick, sc.place].find(p => { const q = P3([p.x, p.y, p.z]); return hypot(q.x - px, q.y - py) < 16; });
+    if (type === 'down') {
+      cv.setPointerCapture(e.pointerId);
+      const h = C3 && hit();
+      this.drag = h ? { h, px, py, z: h.z } : { px, py, yaw: cam.yaw, pitch: cam.pitch };
+      if (h) { this.gen++; pool.cancel('dyn'); this.ref = null; this.res = {}; this.pend = {}; this.batch = null; this.planning = null; this.moveTarget(h); }
+      return true;
+    }
+    const d = this.drag;
+    if (type === 'move') {
+      if (!d) { cv.style.cursor = C3 && hit() ? 'grab' : 'move'; return true; }
+      if (!d.h) {
+        cam.yaw = d.yaw - (px - d.px) * 0.008;
+        cam.pitch = Math.min(1.45, Math.max(0.05, d.pitch + (py - d.py) * 0.006));
+        return true;
+      }
+      if (e.shiftKey) {
+        const depth = P3([d.h.x, d.h.y, d.h.z]).z;
+        d.h.z = Math.min(1.4, Math.max(0.03, d.z - (py - d.py) * depth / C3.F));
+      } else {
+        d.z = d.h.z; d.py = py;
+        const w = rayToPlane(px, py, d.h.z);
+        if (w) { d.h.x = Math.min(1.15, Math.max(-1.15, w[0])); d.h.y = Math.min(1.15, Math.max(-1.15, w[1])); }
+      }
+      this.moveTarget(d.h);
+      return true;
+    }
+    // up / cancel
+    if (d?.h) { this.drag = null; this.replan(); } else this.drag = null;
+    return true;
+  },
+  moveTarget(h) {
+    const now = performance.now();
+    if (this.lastIk && now - this.lastIk < 60) return; // IK on the page: keep dragging smooth
+    this.lastIk = now;
+    const ok = W.arm3_ik(h.x, h.y, h.z, ...h.dir, 1);
+    this.ghostOk = !!ok; this.ghost = ok ? buf(1) : this.ghost;
+    if (!ok) this.ghost = null;
+    this.stats();
+  },
+  wheel(e) { cam.dist = Math.min(7, Math.max(1.3, cam.dist * Math.exp(e.deltaY * 0.001))); },
+  onEdit() { this.replan(); },
+  onSelect() { this.sim(); this.stats(); },
+  help: `A 6-axis arm moves a payload from <b>P</b> to <b>D</b>. RRT-Connect plans one collision-free joint path; each ticked <b>controller</b> then drives the <b>same reference</b> in a 1 kHz torque simulation whose dynamics come from <b>recursive Newton-Euler (RNE)</b>.<br><b>Drag</b> to orbit, <b>wheel</b> to zoom, <b>drag P / D</b> to move a target (<b>Shift</b>: up / down). Raise the speed or the payload, or hide the payload from the model, and watch PD sag and lag.`,
+  legend: [['rgba(29,36,51,0.45)', 'reference tool path'], ['#cbd5e1', 'reference pose'], ['#f59e0b', 'payload'], ['rgba(220,38,38,0.6)', 'torque limit']],
+};
+
+const TASKS = { path: pathT, car: carT, local: localT, multi: multiT, clean: cleanT, arm: armT, dyn: dynT };
 const T = () => TASKS[task];
 
 // ------------------------------------------------------------------ pointer interaction
@@ -1031,6 +1366,7 @@ const pt = e => {
   return toWorld(px, py);
 };
 cv.addEventListener('pointerdown', e => {
+  if (T().pointer?.('down', e)) return;
   const w = pt(e);
   cv.setPointerCapture(e.pointerId);
   if (tool === 'erase') {
@@ -1049,6 +1385,7 @@ cv.addEventListener('pointerdown', e => {
   if (w.x >= world.x0 && w.x <= world.x1 && w.y >= world.y0 && w.y <= world.y1) T().onClick?.(w);
 });
 cv.addEventListener('pointermove', e => {
+  if (T().pointer?.('move', e)) return;
   const w = drag ? (() => { const r = cv.getBoundingClientRect(); view = drag.panel; return toWorld(e.clientX - r.left, e.clientY - r.top); })() : pt(e);
   if (!drag) {
     cv.style.cursor = tool === 'move' ? (hitHandle(w) ? 'grab' : (T().onClick ? 'crosshair' : 'default')) : 'crosshair';
@@ -1067,7 +1404,8 @@ cv.addEventListener('pointermove', e => {
     T().onDrag?.(drag.handle);
   }
 });
-const endDrag = () => {
+const endDrag = e => {
+  if (T().pointer?.('up', e)) return;
   if (!drag) return;
   if (drag.obs) {
     const o = drag.obs, span = world.x1 - world.x0;
@@ -1083,6 +1421,7 @@ const endDrag = () => {
 };
 cv.addEventListener('pointerup', endDrag);
 cv.addEventListener('pointercancel', endDrag);
+cv.addEventListener('wheel', e => { if (T().wheel) { e.preventDefault(); T().wheel(e); } }, { passive: false });
 
 // ------------------------------------------------------------------ UI wiring
 const nav = $('tabs');
@@ -1142,6 +1481,8 @@ function setTask(k) {
   document.querySelectorAll('aside section').forEach(s => s.classList.toggle('hidden', s.dataset.for !== k));
   fillSelect($('env'), Object.entries(ENVS[k]).map(([v, e]) => [v, e.label]), choice[k].env);
   $('parallel').parentElement.classList.toggle('hidden', !t.pend); // DWA and crowds step on the page
+  $('editBox').classList.toggle('hidden', !!t.noEdit);
+  cv.style.cursor = 'default';
   $('help').innerHTML = t.help;
   $('legend').innerHTML = t.legend.map(([c, l]) => `<span class="sw" style="background:${c}"></span><span>${l}</span>`).join('');
   renderMethods(); writeHash();
@@ -1207,6 +1548,14 @@ $('links').onchange = () => armT.enter();
 for (const id of ['armIters', 'armSeed']) $(id).addEventListener('change', () => armT.plan());
 $('planArm').onclick = () => armT.plan();
 $('replayArm').onclick = () => { armT.t0 = performance.now(); };
+
+bindRange('dSpeed', v => v + ' rad/s'); bindRange('dLoad', v => v + ' kg'); bindRange('dWn', v => v + '/s'); bindRange('dPlay', v => v + '×');
+bindRange('dIters'); bindRange('dSeed');
+for (const id of ['dSpeed', 'dLoad', 'dWn']) $(id).addEventListener('change', () => dynT.sim());
+$('dKnown').onchange = () => dynT.sim();
+for (const id of ['dIters', 'dSeed']) $(id).addEventListener('change', () => dynT.replan());
+$('dPlan').onclick = () => dynT.replan();
+$('dReplay').onclick = () => { dynT.t0 = performance.now(); };
 
 new ResizeObserver(() => fit()).observe($('stage'));
 let lastStats = 0;

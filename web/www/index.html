@@ -92,6 +92,7 @@
     <label class="par" title="Each ticked method plans in its own Web Worker with its own WebAssembly instance. Untick to run them one after another and compare the wall time."><input type="checkbox" id="parallel" checked> Plan in parallel <span class="hint">· <span id="threads"></span></span></label>
     <div class="about" id="about"></div>
 
+    <div id="editBox">
     <h2>Edit</h2>
     <div class="tools" id="tools">
       <button data-tool="move" class="on" title="drag handles, click to place a goal / waypoint">Move</button>
@@ -102,6 +103,7 @@
     <div class="btns">
       <button id="clearMap">Clear obstacles</button>
       <button id="resetMap">Reset environment</button>
+    </div>
     </div>
 
     <!-- path planning -->
@@ -159,6 +161,19 @@
       <div class="row"><label>Iterations</label><input type="range" id="armIters" min="500" max="20000" step="500" value="4000"><output id="armItersO"></output></div>
       <div class="row"><label>Seed</label><input type="range" id="armSeed" min="1" max="99" step="1" value="1"><output id="armSeedO"></output></div>
       <div class="btns"><button class="primary" id="planArm">Plan ▶</button><button id="replayArm">Replay</button></div>
+    </section>
+
+    <!-- 3D arm dynamics -->
+    <section data-for="dyn" class="hidden">
+      <h2>Settings</h2>
+      <div class="row"><label>Joint speed</label><input type="range" id="dSpeed" min="0.5" max="4" step="0.25" value="1.5"><output id="dSpeedO"></output></div>
+      <div class="row"><label>Payload</label><input type="range" id="dLoad" min="0" max="5" step="0.5" value="1"><output id="dLoadO"></output></div>
+      <div class="row"><label>Model knows it</label><input type="checkbox" id="dKnown" checked><span class="hint">controllers use the payload mass</span></div>
+      <div class="row"><label>Bandwidth ω<sub>n</sub></label><input type="range" id="dWn" min="4" max="40" step="1" value="15"><output id="dWnO"></output></div>
+      <div class="row"><label>Playback</label><input type="range" id="dPlay" min="0.25" max="2" step="0.25" value="1"><output id="dPlayO"></output></div>
+      <div class="row"><label>RRT iterations</label><input type="range" id="dIters" min="500" max="20000" step="500" value="6000"><output id="dItersO"></output></div>
+      <div class="row"><label>Seed</label><input type="range" id="dSeed" min="1" max="50" step="1" value="1"><output id="dSeedO"></output></div>
+      <div class="btns"><button class="primary" id="dPlan">Replan ▶</button><button id="dReplay">Replay</button></div>
     </section>
 
     <h2>Result</h2>
