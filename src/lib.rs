@@ -10,6 +10,7 @@
 //! | Planar serial arm | [`arm`] | FK, analytic/numeric IK, joint-space collision checking |
 //! | Spatial 6-axis arm | [`arm3d`] | DH kinematics, recursive Newton-Euler dynamics, IK, 3D collision checking, PD / computed-torque simulation |
 //! | Differential drive, reactive | [`dwa`] | Dynamic Window Approach |
+//! | Unattended operation (any mobile robot) | [`mission`], [`battery`], [`recovery`], [`events`] | return-to-charger by path-distance energy budget, dead-end back-out, stuck detection + recovery ladder, fleet notifications and shared obstacle reports |
 //! | All | [`trajectory`] | cubic spline, quintic polynomial, trapezoidal profile, path time-parameterisation |
 //!
 //! The crate has no dependencies, is deterministic (all randomness comes from a
@@ -17,14 +18,18 @@
 
 pub mod arm;
 pub mod arm3d;
+pub mod battery;
 pub mod coverage;
 pub mod docking;
 pub mod dubins;
 pub mod dwa;
+pub mod events;
 pub mod geometry;
 pub mod grid;
 pub mod hybrid_astar;
+pub mod mission;
 pub mod multi_robot;
+pub mod recovery;
 pub mod reeds_shepp;
 #[cfg(feature = "render")]
 pub mod render;

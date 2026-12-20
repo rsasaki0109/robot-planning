@@ -28,11 +28,15 @@ different controllers.
 | **Pick and place**: collision-aware IK + joint-space RRT-Connect for a 3-link arm | **Parallel parking**: Hybrid A* with reversing and Reeds-Shepp analytic shots (red = reverse) |
 | ![multi-robot rvo](docs/media/multi_robot_rvo.gif) | ![multi-robot prioritized](docs/media/multi_robot_prioritized.gif) |
 | **Many robots, decentralised**: 10 robots swap across a circle around an obstacle with sampled reciprocal velocity obstacles and a pass-on-the-right preference; no contact | **Many robots, centralised**: 4 AMRs cross the warehouse with prioritized space-time A* (cells and edge swaps reserved in priority order) |
+| ![operations](docs/media/operations.gif) | |
+| **Unattended fleet** (`mission`): robot 0 goes charging when its energy budget runs out, hits an invisible glass partition on the way, recovers and posts it; robot 1 backs out of an aisle blocked by a pallet, reroutes on robot 0's report and gives way head-on. Chargers are claimed so the two never race for one dock | |
 
 ```bash
 cargo run --release --features render --example task_gallery            # all GIFs -> out/tasks/
 cargo run --release --features render --example task_gallery parking    # just one
 cargo run --release --example planner_gallery                           # SVG figures + table -> out/planning/
+cargo run --release --example fleet_ops                                 # unattended fleet: operator console
+cargo run --release --example fleet_ops -- --json                       # same, one JSON object per event
 ```
 
 ## Which planner for which task?
@@ -48,6 +52,7 @@ cargo run --release --example planner_gallery                           # SVG fi
 | Fleets / crowds | many mobile robots | `multi_robot` | sampled reciprocal velocity obstacles (decentralised), prioritized space-time A* (centralised) |
 | Pick and place | planar serial arm | `arm` | FK, Jacobian, DLS IK, collision-aware IK, joint-space `StateSpace` |
 | Pick and place with dynamics | 6-axis spatial arm | `arm3d` | DH kinematics, recursive Newton-Euler (RNE) inverse dynamics, forward dynamics, 3D collision checking, PD / gravity-compensated / feed-forward / computed-torque control simulation |
+| Unattended operation | any mobile robot / fleet | `mission`, `battery`, `recovery`, `events` | return-to-charger from a path-distance energy budget (+ one-leg look-ahead), dock / charge / undock / resume, charger reservation, dead-end detection and reverse back-out, no-progress detection with an escalating recovery ladder, robot-robot give-way, notifications (severity, JSON, throttling) and a fleet blackboard for shared obstacle reports |
 | Reactive local avoidance | diff drive | `dwa` | Dynamic Window Approach; `plan_with_movers` checks each rollout step against constant-velocity predictions of moving discs (people, carts) |
 | Turning paths into references | all | `trajectory` | cubic / arc-length splines, quintic polynomials, trapezoidal profiles, curvature- and accel-limited time-parameterisation, joint trajectories |
 | Benchmarks | all | `scenes` | warehouse (AMR), parking lot (car), forest (quadrotor x-z), arm work cell |
@@ -59,6 +64,46 @@ needs `sample / distance / interpolate / is_valid`.
 |:---:|:---:|
 | ![](docs/media/warehouse_all.svg) | ![](docs/media/arm_rrt_connect.svg) |
 | All warehouse planners overlaid (`planner_gallery`) | Arm sweep along the joint-space plan |
+
+## Unattended operation / 実運用機能
+
+`mission::Fleet` runs the layer above the planners that keeps robots working without
+an operator watching. 人が張り付かなくても動き続けるための運用レイヤです。
+
+| Feature | How | Module |
+|---|---|---|
+| **Auto-return to charge** 充電スポットへの自動帰還 | every step: energy to reach the nearest charger = path distance (multi-source Dijkstra field, O(1) lookup) × safety factor + reserve; before each leg: can it do the leg *and* still get home? Docks aligned, charges to `resume_soc`, undocks in reverse and resumes at the interrupted goal; goes home after the last goal | `battery`, `grid::distance_field`, `docking` |
+| **Charger reservation** 充電器の予約 | chargers are claimed on the fleet blackboard, so robots pick the cheapest *free* one | `events::Blackboard` |
+| **Dead ends** 袋小路からの脱出 | obstacles missing from the floor plan are mapped when the range sensor sees them; when the new plan turns back, a robot that needs room to turn reverses along its own trail to the first spot with `turn_clearance_m` | `recovery::{is_reversal, backout_path, is_cul_de_sac}` |
+| **Stuck recovery** スタック回復 | no shortening of the remaining path for `stuck_window_s` (glass, low objects the sensor misses) → wait → back up, mark what the bumper touched, replan → back up further → skip the goal and request help | `recovery::{ProgressMonitor, RecoveryLadder}` |
+| **Robots in each other's way** ロボット同士 | never drive into another robot; head-on, the higher id detours around the other (either one after a long standoff, anyone around a parked robot) | `mission` |
+| **Notify others** 他への通知 | every decision is an `Event` (info / warning / critical) with a message and a JSON line for MQTT / webhooks / log shippers; `MinSeverity` and `Throttle` shape what reaches a pager; obstacles one robot finds are posted to the blackboard and the others replan around them before getting there | `events` |
+
+```rust
+use robo_planning::events::{Callback, Event, MinSeverity, Severity, Throttle};
+use robo_planning::mission::{Fleet, MissionConfig};
+use robo_planning::{scenes, Pose2, Vec2};
+
+let mut fleet = Fleet::new(scenes::ops_floor(), MissionConfig::default());
+let goals = vec![Vec2::new(18.5, 10.5), Vec2::new(4.5, 1.0)];
+fleet.add_robot(Pose2::new(2.0, 3.0, 0.0), goals, 0.6); // 60 % charged
+// operator pager: warnings and up, one per kind per robot per 30 s
+fleet.add_sink(Box::new(MinSeverity {
+    min: Severity::Warning,
+    inner: Throttle::new(Callback(|e: &Event| println!("{}", e.to_json())), 30.0),
+}));
+assert!(fleet.run(900.0));
+assert_eq!(fleet.robots[0].reached(), 2);
+```
+
+```text
+[   25.4s] robot 1 warning: dead end at (10.4, 4.8), backing out 3.5 m
+[   28.6s] robot 0 warning: battery 35%, returning to charge
+[   32.6s] robot 0 warning: no progress for 3 s at (17.2, 1.3)
+[   37.6s] robot 0 warning: recovery #2: back up 0.5 m and replan
+[   37.6s] robot 1 info: rerouted, area reported by robot 0
+[   61.1s] robot 0 info: docked at charger 0
+```
 
 ## Features
 

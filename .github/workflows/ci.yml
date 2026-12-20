@@ -14,4 +14,5 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all-features
       - run: cargo run --release --example planner_gallery
+      - run: cargo run --release --example fleet_ops
       - run: cargo run --release --features render --example task_gallery
