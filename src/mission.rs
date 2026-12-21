@@ -106,6 +106,8 @@ pub struct MissionConfig {
     pub max_backout_m: f64,
     /// recovery behaviours
     pub ladder: RecoveryLadder,
+    /// replan around obstacles the other robots reported on the blackboard
+    pub share_reports: bool,
 }
 
 impl Default for MissionConfig {
@@ -124,6 +126,7 @@ impl Default for MissionConfig {
             turn_clearance_m: 0.6,
             max_backout_m: 8.0,
             ladder: RecoveryLadder::default(),
+            share_reports: true,
         }
     }
 }
@@ -769,7 +772,7 @@ impl Robot {
         let fresh: Vec<AreaReport> = board.since(self.board_seen).to_vec();
         self.board_seen = board.reports.len();
         let me = self.id;
-        for r in fresh.iter().filter(|r| r.reported_by != me) {
+        for r in fresh.iter().filter(|r| cfg.share_reports && r.reported_by != me) {
             if let Some(k) = world.hidden.iter().position(|h| h.obstacle == r.obstacle) {
                 self.discovered[k] = true;
             }
@@ -1024,6 +1027,47 @@ impl Fleet {
     pub fn add_sink(&mut self, n: Box<dyn Notifier>) {
         self.sinks.push(n);
     }
+    /// Puts an obstacle into the running world; the robots find it by themselves.
+    pub fn add_hidden(&mut self, h: HiddenObstacle) {
+        self.world.hidden.push(h);
+        self.true_map = self.world.true_map();
+        for r in &mut self.robots {
+            r.discovered.push(false);
+        }
+    }
+    /// Takes a hidden obstacle out of the running world and out of every map and
+    /// report (an operator cleared it). Returns whether it was there.
+    pub fn remove_hidden(&mut self, o: &Obstacle) -> bool {
+        let Some(k) = self.world.hidden.iter().position(|h| h.obstacle == *o) else {
+            return false;
+        };
+        self.world.hidden.remove(k);
+        self.true_map = self.world.true_map();
+        for r in &mut self.robots {
+            r.discovered.remove(k);
+            // `board_seen` indexes the reports: shift it by those dropped below
+            let seen = &self.board.reports[..r.board_seen];
+            r.board_seen -= seen.iter().filter(|a| a.obstacle == *o).count();
+            let n = r.known.obstacles.len();
+            r.known.obstacles.retain(|x| x != o);
+            if r.known.obstacles.len() != n {
+                r.rebuild(&self.world, &self.cfg);
+            }
+        }
+        self.board.reports.retain(|a| a.obstacle != *o);
+        true
+    }
+    /// Appends a goal to a robot's mission while it runs. A robot already
+    /// parked after its last goal leaves the charger once charged.
+    pub fn add_goal(&mut self, robot: usize, goal: Vec2) {
+        let r = &mut self.robots[robot];
+        r.goals.push(goal);
+        r.outcome.push(None);
+        r.finished_goals = false;
+        if r.mode == Mode::Done {
+            r.mode = Mode::Charging;
+        }
+    }
     /// Advances every robot by one control period.
     pub fn step(&mut self) {
         self.t_s += self.cfg.dt_s;
@@ -1207,6 +1251,87 @@ mod tests {
         assert_eq!(f.robots[0].reached() + f.robots[1].reached(), 2);
         let gw = f.events("giving_way");
         assert!(!gw.is_empty() && gw.iter().all(|e| e.robot == 1), "{:#?}", f.log);
+    }
+
+    #[test]
+    fn obstacles_and_goals_can_change_while_running() {
+        let mut f = Fleet::new(world(), cfg());
+        let id = f.add_robot(Pose2::new(2.0, 1.0, 0.0), vec![Vec2::new(11.5, 1.0)], 1.0);
+        f.run(1.0);
+        let pallet = Obstacle::Rect {
+            min: Vec2::new(6.0, 0.4),
+            max: Vec2::new(6.7, 1.6),
+        };
+        f.add_hidden(HiddenObstacle {
+            obstacle: pallet,
+            visible: true,
+        });
+        f.run(4.0);
+        assert!(f.robots[id].known.obstacles.contains(&pallet));
+        assert_eq!(f.board.reports.len(), 1);
+        assert!(f.remove_hidden(&pallet) && !f.remove_hidden(&pallet));
+        assert!(!f.robots[id].known.obstacles.contains(&pallet));
+        assert!(f.board.reports.is_empty());
+        assert!(f.run(300.0));
+        f.add_goal(id, Vec2::new(4.0, 6.0));
+        assert!(!f.all_finished());
+        assert!(f.run(1500.0));
+        assert_eq!(f.robots[id].outcome, vec![Some(true); 2]);
+    }
+
+    /// Random obstacles and goals thrown into a running fleet: no panic, no
+    /// robot inside an obstacle it could have avoided, no robots touching.
+    #[test]
+    fn survives_random_edits() {
+        // 40 missions, spread over threads
+        std::thread::scope(|sc| {
+            for seed in 0..8 {
+                sc.spawn(move || random_edits(seed, 5));
+            }
+        });
+    }
+
+    fn random_edits(seed: u64, rounds: usize) {
+        let mut rng = crate::rng::Rng::new(5 + seed);
+        for round in 0..rounds {
+            let mut f = crate::scenes::ops_demo();
+            for k in 0..2500 {
+                f.step();
+                let gap = f.robots[0].pose.pos().dist(f.robots[1].pose.pos());
+                assert!(gap >= 0.7, "seed {seed} round {round}, t {:.1}: gap {gap}", f.t_s);
+                if k % 60 != 0 {
+                    continue;
+                }
+                let c = Vec2::new(rng.range(0.3, 19.7), rng.range(0.3, 11.7));
+                match rng.range(0.0, 5.0) as usize {
+                    0 | 1 => {
+                        // never dropped onto a robot
+                        let o = Obstacle::Circle {
+                            center: c,
+                            radius_m: rng.range(0.1, 0.8),
+                        };
+                        if f.robots.iter().all(|r| o.distance(r.pose.pos()) > 0.4) {
+                            let visible = rng.range(0.0, 1.0) < 0.6;
+                            f.add_hidden(HiddenObstacle { obstacle: o, visible });
+                        }
+                    }
+                    2 => {
+                        if let Some(h) = f.world.hidden.first().copied() {
+                            f.remove_hidden(&h.obstacle);
+                        }
+                    }
+                    3 => f.add_goal(k / 60 % 2, c),
+                    _ => {}
+                }
+                for r in &f.robots {
+                    assert!(r.pose.x.is_finite() && r.pose.y.is_finite());
+                    if r.charger.is_none() {
+                        let c = f.true_map.clearance(r.pose.pos());
+                        assert!(c > 0.25, "seed {seed} round {round}, t {:.1}: clearance {c}", f.t_s);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

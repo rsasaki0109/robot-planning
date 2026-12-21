@@ -11,7 +11,7 @@ different controllers.
 
 ![robo-planning hero](docs/media/hero.gif)
 
-**▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — tick several methods and compare them on the same course for seven tasks (path planning, car parking, DWA among people, multi-robot, cleaning & patrol, robot arm, 3D arm dynamics), compiled to WebAssembly ([web/](web/)).
+**▶ Play in the browser: [rsasaki0109.github.io/robot-planning](https://rsasaki0109.github.io/robot-planning/)** — tick several methods and compare them on the same course for eight tasks (path planning, car parking, DWA among people, multi-robot, unattended fleet, cleaning & patrol, robot arm, 3D arm dynamics), compiled to WebAssembly ([web/](web/)).
 同じコースで複数の手法を Web Worker で並列に計画し、同時に走らせて比べられます。障害物やスタート・ゴールも動かせます。6軸アームの 3D 動力学シミュレーション（RNE）では、同じ軌道を PD・重力補償・RNE フィードフォワード・計算トルク法で追従させて比べられます。
 
 ## Gallery by task
@@ -66,6 +66,9 @@ needs `sample / distance / interpolate / is_valid`.
 | All warehouse planners overlaid (`planner_gallery`) | Arm sweep along the joint-space plan |
 
 ## Unattended operation / 実運用機能
+
+**▶ [Try it in the browser](https://rsasaki0109.github.io/robot-planning/#ops/far/0,3)**: compare operating policies side by side, and drop obstacles in front of the running robots.
+ブラウザで運用方針を並べて比べられます。走行中のロボットの前に障害物を置くこともできます。
 
 `mission::Fleet` runs the layer above the planners that keeps robots working without
 an operator watching. 人が張り付かなくても動き続けるための運用レイヤです。

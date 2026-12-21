@@ -7,11 +7,14 @@
 
 use robo_planning::arm::{ArmSpace, PlanarArm};
 use robo_planning::arm3d::{self, Arm3, Arm3Space, Controller, Obstacle3, SimConfig, V3};
+use robo_planning::battery::{BatteryModel, ReturnPolicy};
 use robo_planning::dwa::{self, DwaConfig, MovingDisc};
 use robo_planning::geometry::path_length;
 use robo_planning::grid::{self, OccupancyGrid};
 use robo_planning::hybrid_astar::{self, HybridAStarConfig};
+use robo_planning::mission::{Fleet, HiddenObstacle, MissionConfig, Mode, World};
 use robo_planning::multi_robot::{prioritized_plan, Agent, RvoConfig, RvoSim};
+use robo_planning::recovery::{RecoveryAction, RecoveryLadder};
 use robo_planning::rng::Rng;
 use robo_planning::sampling::{self, Point2Space, SamplingConfig, SamplingResult, StateSpace, Tree};
 use robo_planning::trajectory::JointTrajectory;
@@ -49,6 +52,9 @@ struct State {
     arm: Option<PlanarArm>,
     arm3: Arm3,
     obs3: Vec<Obstacle3>,
+    /// unattended fleets, one per operating policy
+    ops: Vec<Fleet>,
+    text: String,
 }
 
 thread_local! {
@@ -62,6 +68,8 @@ thread_local! {
         arm: None,
         arm3: Arm3::six_axis(),
         obs3: Vec::new(),
+        ops: Vec::new(),
+        text: String::new(),
     });
 }
 
@@ -1254,6 +1262,260 @@ pub extern "C" fn arm3_sim(controller: u32, n: u32, speed: f64, payload: f64, mo
     })
 }
 
+// ---------------------------------------------------------------- unattended fleet
+
+/// Battery drawn by the electronics [W]; keeps a waiting robot from being free.
+const OPS_IDLE_W: f64 = 40.0;
+
+/// `kind, a, b, c, d` as written by the page (see [`map_obstacles`]).
+fn obstacle_of(kind: f64, a: f64, b: f64, c: f64, d: f64) -> Obstacle {
+    if kind == 0.0 {
+        Obstacle::Rect {
+            min: Vec2::new(a.min(c), b.min(d)),
+            max: Vec2::new(a.max(c), b.max(d)),
+        }
+    } else {
+        Obstacle::Circle {
+            center: Vec2::new(a, b),
+            radius_m: c,
+        }
+    }
+}
+
+/// Removes every fleet.
+#[no_mangle]
+pub extern "C" fn ops_clear() {
+    with(|s| s.ops.clear())
+}
+
+/// Adds a fleet on the current map (= floor plan) and returns its index.
+///
+/// `policy`: 0 everything on, 1 robots do not use each other's reports, 2 no
+/// recovery (a stuck robot asks for help at once), 3 return to charge at a fixed
+/// 20 % instead of from the energy needed to get home.
+///
+/// Input buffer: `n_hidden, [kind a b c d visible].., n_chargers, [x y th]..,
+/// n_robots, [x y th soc n_goals [x y]..]..`. Returns 999 when it is too short.
+#[no_mangle]
+pub extern "C" fn ops_add(policy: u32, capacity_wh: f64, sensor_m: f64) -> u32 {
+    with(|s| {
+        let State { map, input, ops, .. } = s;
+        let Some(f) = ops_build(map, input, policy, capacity_wh, sensor_m) else {
+            return 999;
+        };
+        ops.push(f);
+        (ops.len() - 1) as u32
+    })
+}
+
+fn ops_build(map: &Map2D, input: &[f64], policy: u32, capacity_wh: f64, sensor_m: f64) -> Option<Fleet> {
+    let mut it = input.iter().copied();
+    let mut hidden = Vec::new();
+    for _ in 0..it.next()? as usize {
+        let obstacle = obstacle_of(it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
+        hidden.push(HiddenObstacle {
+            obstacle,
+            visible: it.next()? != 0.0,
+        });
+    }
+    let mut chargers = Vec::new();
+    for _ in 0..it.next()? as usize {
+        chargers.push(Pose2::new(it.next()?, it.next()?, it.next()?));
+    }
+    let mut cfg = MissionConfig {
+        speed_mps: 1.2,
+        sensor_range_m: sensor_m,
+        turn_clearance_m: 0.9,
+        battery: BatteryModel {
+            capacity_wh,
+            drive_wh_per_m: 1.0,
+            idle_w: OPS_IDLE_W,
+            // about a minute from empty to full, whatever the capacity
+            charge_w: capacity_wh * 60.0,
+        },
+        share_reports: policy != 1,
+        ..Default::default()
+    };
+    if policy == 2 {
+        cfg.ladder = RecoveryLadder::new(vec![RecoveryAction::RequestHelp]);
+    }
+    if policy == 3 {
+        cfg.policy = ReturnPolicy {
+            reserve_soc: 0.2,
+            safety_factor: 0.0,
+            ..cfg.policy
+        };
+    }
+    let world = World {
+        map: map.clone(),
+        hidden,
+        chargers,
+    };
+    let mut f = Fleet::new(world, cfg);
+    for _ in 0..it.next()? as usize {
+        let pose = Pose2::new(it.next()?, it.next()?, it.next()?);
+        let soc = it.next()?;
+        let mut goals = Vec::new();
+        for _ in 0..it.next()? as usize {
+            goals.push(Vec2::new(it.next()?, it.next()?));
+        }
+        f.add_robot(pose, goals, soc);
+    }
+    Some(f)
+}
+
+/// Advances every fleet by `k` control periods of 0.1 s; a fleet whose robots
+/// have all finished stands still. Returns how many fleets are still running.
+#[no_mangle]
+pub extern "C" fn ops_step(k: u32) -> u32 {
+    with(|s| {
+        for f in &mut s.ops {
+            for _ in 0..k {
+                if f.all_finished() {
+                    break;
+                }
+                f.step();
+            }
+        }
+        s.ops.iter().filter(|f| !f.all_finished()).count() as u32
+    })
+}
+
+/// Drops an obstacle into every running fleet; `visible` = 0 for one the range
+/// sensor cannot see.
+#[no_mangle]
+pub extern "C" fn ops_add_hidden(kind: u32, a: f64, b: f64, c: f64, d: f64, visible: u32) {
+    with(|s| {
+        for f in &mut s.ops {
+            f.add_hidden(HiddenObstacle {
+                obstacle: obstacle_of(kind as f64, a, b, c, d),
+                visible: visible != 0,
+            });
+        }
+    })
+}
+
+/// Clears an obstacle out of every running fleet (same numbers as when added).
+#[no_mangle]
+pub extern "C" fn ops_remove_hidden(kind: u32, a: f64, b: f64, c: f64, d: f64) {
+    with(|s| {
+        for f in &mut s.ops {
+            f.remove_hidden(&obstacle_of(kind as f64, a, b, c, d));
+        }
+    })
+}
+
+/// Sends an extra goal to robot `robot` of every fleet.
+#[no_mangle]
+pub extern "C" fn ops_add_goal(robot: u32, x: f64, y: f64) {
+    with(|s| {
+        for f in &mut s.ops {
+            if (robot as usize) < f.robots.len() {
+                f.add_goal(robot as usize, Vec2::new(x, y));
+            }
+        }
+    })
+}
+
+/// State of fleet `i`; returns 1 when all robots have finished. Buffers:
+/// 0 per robot `[x, y, th, mode, soc, charger or -1, reached, skipped, goals,
+/// driven, distance home, remaining points, of these driven in reverse]`,
+/// 1 remaining paths `x y` one after another, 2 per goal `[robot, x, y, outcome]`
+/// (0 open, 1 reached, 2 skipped), 3 `[time, reports]`, 4 per hidden obstacle:
+/// known to someone (1) or not (0). Modes: 0 working, 1 returning, 2 charging,
+/// 3 recovering, 4 done, 5 stranded.
+#[no_mangle]
+pub extern "C" fn ops_get(i: u32) -> u32 {
+    with(|s| {
+        clear_bufs(s);
+        let State { ops, bufs, .. } = s;
+        let Some(f) = ops.get(i as usize) else { return 0 };
+        for r in &f.robots {
+            let mode = match r.mode {
+                Mode::Working => 0.0,
+                Mode::Returning => 1.0,
+                Mode::Charging => 2.0,
+                Mode::Recovering => 3.0,
+                Mode::Done => 4.0,
+                Mode::Stranded => 5.0,
+            };
+            let moving = matches!(r.mode, Mode::Working | Mode::Returning | Mode::Recovering);
+            let path = if moving { r.remaining_path() } else { Vec::new() };
+            let rev = if r.is_reversing() && moving {
+                (r.reverse_until - r.wp + 1).min(path.len())
+            } else {
+                0
+            };
+            bufs[0].extend_from_slice(&[
+                r.pose.x,
+                r.pose.y,
+                r.pose.theta_rad,
+                mode,
+                r.battery.soc(),
+                r.charger.map_or(-1.0, |c| c as f64),
+                r.reached() as f64,
+                r.skipped() as f64,
+                r.goals.len() as f64,
+                r.odometer_m,
+                r.distance_home_m(&f.cfg),
+                path.len() as f64,
+                rev as f64,
+            ]);
+            push_pts(&mut bufs[1], &path);
+            for (g, o) in r.goals.iter().zip(&r.outcome) {
+                let o = match o {
+                    None => 0.0,
+                    Some(true) => 1.0,
+                    Some(false) => 2.0,
+                };
+                bufs[2].extend_from_slice(&[r.id as f64, g.x, g.y, o]);
+            }
+        }
+        bufs[3].extend_from_slice(&[f.t_s, f.board.reports.len() as f64]);
+        for h in &f.world.hidden {
+            let known = f.robots.iter().any(|r| r.known.obstacles.contains(&h.obstacle));
+            bufs[4].push(known as u8 as f64);
+        }
+        f.all_finished() as u32
+    })
+}
+
+/// Trail of robot `robot` in fleet `i` as `x y` points in buffer 5, from point
+/// `from` on (the page keeps what it has already read).
+#[no_mangle]
+pub extern "C" fn ops_trail(i: u32, robot: u32, from: u32) {
+    with(|s| {
+        let State { ops, bufs, .. } = s;
+        bufs[5].clear();
+        if let Some(r) = ops.get(i as usize).and_then(|f| f.robots.get(robot as usize)) {
+            push_pts(&mut bufs[5], &r.trail[(from as usize).min(r.trail.len())..]);
+        }
+    })
+}
+
+/// Events of fleet `i` from number `from` on, one JSON object per line, into the
+/// text buffer (`text_ptr`); returns its length in bytes.
+#[no_mangle]
+pub extern "C" fn ops_events(i: u32, from: u32) -> u32 {
+    with(|s| {
+        let State { ops, text, .. } = s;
+        text.clear();
+        if let Some(f) = ops.get(i as usize) {
+            for e in f.log.iter().skip(from as usize) {
+                *text += &e.to_json();
+                text.push('\n');
+            }
+        }
+        text.len() as u32
+    })
+}
+
+/// Pointer to the UTF-8 text buffer.
+#[no_mangle]
+pub extern "C" fn text_ptr() -> *const u8 {
+    with(|s| s.text.as_ptr())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,6 +1527,54 @@ mod tests {
     fn write(v: &[f64]) {
         let p = input(v.len() as u32);
         unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len()) };
+    }
+
+    /// The warehouse mission of `scenes::ops_floor` in the page's input format.
+    fn ops_input() -> Vec<f64> {
+        map_reset(0.0, 0.0, 20.0, 12.0);
+        for x in [6.0, 8.4, 10.8, 13.2] {
+            map_add_rect(x, 2.2, x + 1.0, 9.8);
+        }
+        let mut v = vec![2.0];
+        v.extend([0.0, 9.4, 6.2, 10.8, 7.0, 1.0]); // pallet
+        v.extend([0.0, 16.6, 0.0, 16.8, 5.0, 0.0]); // glass
+        v.push(2.0);
+        v.extend([0.45, 3.0, std::f64::consts::PI, 0.45, 7.0, std::f64::consts::PI]);
+        v.push(1.0);
+        v.extend([2.0, 3.0, 0.0, 0.6, 3.0, 18.5, 10.5, 18.5, 1.2, 4.5, 1.0]);
+        v
+    }
+
+    #[test]
+    fn unattended_fleets() {
+        ops_clear();
+        write(&ops_input());
+        for policy in 0..4 {
+            assert_eq!(ops_add(policy, 120.0, 1.5), policy);
+        }
+        ops_step(20);
+        ops_get(0);
+        assert_eq!(read(0).len(), 13);
+        assert_eq!(read(1).len(), 2 * read(0)[11] as usize);
+        assert_eq!(read(2).len(), 4 * 3);
+        assert_eq!(read(4), vec![0.0, 0.0]);
+        // edits reach every fleet
+        ops_add_hidden(1, 10.0, 11.0, 0.3, 0.0, 1);
+        ops_get(3);
+        assert_eq!(read(4).len(), 3);
+        ops_remove_hidden(1, 10.0, 11.0, 0.3, 0.0);
+        ops_add_goal(0, 4.0, 9.0);
+        assert_eq!(ops_step(20_000), 0);
+        assert_eq!(ops_get(0), 1);
+        assert_eq!(&read(0)[6..9], &[4.0, 0.0, 4.0]);
+        ops_trail(0, 0, 0);
+        assert!(read(5).len() > 100);
+        let n = ops_events(0, 0) as usize;
+        let text = with(|s| s.text.clone());
+        assert_eq!(text.len(), n);
+        assert!(text.contains("\"kind\":\"returning_to_charger\""));
+        write(&[3.0, 1.0]);
+        assert_eq!(ops_add(0, 120.0, 1.5), 999);
     }
 
     #[test]

@@ -155,6 +155,7 @@ const pathLen = pts => { let l = 0; for (let i = 2; i < pts.length; i += 2) l +=
 // ------------------------------------------------------------------ environments
 const R = (x0, y0, x1, y1) => ({ k: 'rect', x0: Math.min(x0, x1), y0: Math.min(y0, y1), x1: Math.max(x0, x1), y1: Math.max(y0, y1) });
 const D = (x, y, r) => ({ k: 'circle', x, y, r });
+const U = (o, hid) => ({ ...o, hid });
 const P = (x, y, th = 0) => ({ x, y, th });
 // 3D scenes: boxes, spheres and tool targets (position + tool axis; default pointing down)
 const B = (x0, y0, z0, x1, y1, z1) => ({ k: 'box', min: [x0, y0, z0], max: [x1, y1, z1] });
@@ -236,6 +237,35 @@ const ENVS = {
     warehouse: { label: 'Warehouse aisles', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, obs: [R(4, 2, 5, 10), R(8, 2, 9, 10), R(12, 2, 13, 10), R(16, 2, 17, 10)] }) },
     pillars: { label: 'Pillar grid', build: () => { const o = []; for (let i = 1; i < 4; i++) for (let j = 1; j < 4; j++) o.push(D(i * 3.5, j * 3.5, 0.5)); return { world: { x0: 0, y0: 0, x1: 14, y1: 14 }, obs: o }; } },
   },
+  // unattended fleet: chargers, robots with their goals, battery capacity [Wh];
+  // obstacles made by U() are not on the floor plan (1 lidar sees it, 2 glass)
+  ops: {
+    floor: { label: 'Warehouse: blocked aisle + glass', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120,
+      obs: [R(6, 2.2, 7, 9.8), R(8.4, 2.2, 9.4, 9.8), R(10.8, 2.2, 11.8, 9.8), R(13.2, 2.2, 14.2, 9.8), R(0, 10.2, 3, 12), D(3.2, 6, 0.5), U(R(9.4, 6.2, 10.8, 7), 1), U(R(16.6, 0, 16.8, 5), 2)],
+      chargers: [P(0.45, 3, PI), P(0.45, 7, PI), P(0.45, 1, PI)],
+      robots: [
+        { ...P(2, 3), soc: 0.6, goals: [P(18.5, 10.5), P(18.5, 1.2), P(10.1, 9), P(4.5, 1)] },
+        { ...P(2, 7), soc: 1, goals: [P(12.5, 10.8), P(10.1, 3), P(18.5, 2.5), P(4.5, 9)] },
+        { ...P(2, 1), soc: 0.8, goals: [P(7.7, 5), P(12.5, 5), P(15.5, 8)] },
+      ] }) },
+    far: { label: 'Long haul: far from the charger', build: () => ({ world: { x0: 0, y0: 0, x1: 24, y1: 12 }, cap: 120,
+      obs: [R(5, 0, 6, 9.5), R(10, 2.5, 11, 12), R(15, 0, 16, 9.5), R(19.5, 4, 20.5, 8)],
+      chargers: [P(0.45, 2, PI), P(0.45, 4.5, PI), P(0.45, 7, PI)],
+      robots: [
+        { ...P(2.5, 2), soc: 1, goals: [P(22.5, 1.5), P(8, 6), P(22.5, 10.5), P(3, 10.5)] },
+        { ...P(2.5, 4.5), soc: 0.9, goals: [P(13, 6), P(17.7, 1.5), P(8, 1.5)] },
+        { ...P(2.5, 7), soc: 0.8, goals: [P(8, 10.8), P(13, 1.2)] },
+      ] }) },
+    office: { label: 'Office: closed doors', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120,
+      // the office with a second door out of the top left room
+      obs: [R(0, 6, 3.5, 6.3), R(4.7, 6, 8.5, 6.3), R(8.2, 6.3, 8.5, 8.8), R(8.2, 10.2, 8.5, 12), R(8.2, 0, 8.5, 4.2), R(11.5, 0, 11.8, 3), R(11.5, 4.2, 11.8, 8.5), R(11.8, 8.2, 16, 8.5), R(17.2, 8.2, 20, 8.5), R(1.2, 1.2, 3.2, 2.4), R(13.5, 1.5, 15.5, 3.5), U(R(3.5, 6.05, 4.7, 6.25), 1), U(R(11.55, 3, 11.75, 4.2), 2)],
+      chargers: [P(0.45, 11, PI), P(0.45, 9, PI), P(0.45, 7.2, PI)],
+      robots: [
+        { ...P(2, 11), soc: 0.7, goals: [P(2, 4.5), P(18.5, 10.5), P(6.5, 1.5)] },
+        { ...P(2, 9), soc: 0.9, goals: [P(10, 1.5), P(14, 6), P(6.5, 11)] },
+        { ...P(2, 7.2), soc: 0.8, goals: [P(6.5, 7.5), P(10, 10.5)] },
+      ] }) },
+  },
   clean: {
     living: { label: 'Living room', build: () => ({ world: { x0: 0, y0: 0, x1: 10, y1: 8 }, obs: [R(0.5, 5.5, 3.5, 7.5), R(4.5, 2.8, 6.8, 4.4), D(8.3, 6.3, 0.5), D(2.2, 1.6, 0.35), R(7.5, 0, 10, 1.2)], start: P(0.6, 0.6), wps: [P(9.3, 7.3), P(5.6, 6.5), P(1.0, 4.6), P(5.6, 1.8), P(9.2, 3.0)] }) },
     office: { label: 'Office rooms', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, obs: officeObs(), start: P(0.6, 0.6), wps: [P(2, 10.5), P(6.5, 10.5), P(10, 10.5), P(14, 10.5), P(18.5, 10.5), P(18.5, 1), P(14, 6), P(10, 2), P(5, 3.5)] }) },
@@ -285,6 +315,7 @@ const colorOf = m => MC[m % MC.length];
 function syncMap() {
   W.map_reset(world.x0, world.y0, world.x1, world.y1);
   for (const o of sc.obs) {
+    if (o.hid) continue; // not on the floor plan: the robots have to find it
     if (o.k === 'rect') W.map_add_rect(o.x0, o.y0, o.x1, o.y1); else W.map_add_circle(o.x, o.y, o.r);
   }
 }
@@ -841,6 +872,176 @@ const multiT = {
   legend: [['hsl(200,70%,50%)', 'robot (white line = velocity)'], ['hsla(200,70%,50%,0.4)', 'trail']],
 };
 
+// ------------------------------------------------------------------ OPS task (unattended fleet)
+// The same mission under several operating policies, one panel each. Obstacles
+// with `hid` are not on the robots' floor plan; editing them does not restart.
+const OPS_COL = ['#ea580c', '#db2777', '#4338ca']; // robots; not the policy colours
+const OPS_MODE = ['working', 'to charger', 'charging', 'waiting', 'done', 'stranded'];
+const obsRec = o => o.k === 'rect' ? [0, o.x0, o.y0, o.x1, o.y1] : [1, o.x, o.y, o.r, 0];
+const textOf = n => new TextDecoder().decode(new Uint8Array(W.memory.buffer, W.text_ptr(), n));
+const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+const opsT = {
+  label: 'Unattended fleet',
+  methods: [
+    ['Everything on', 'Goes to charge when the energy to get home (path distance × 1.3 + 10 % reserve) is about to exceed what is left, backs out of dead ends, recovers when stuck, and replans around what the other robots report.', 'all on'],
+    ['No shared reports', 'Robots keep what they find to themselves, so each one has to run into the same blocked aisle or glass wall.', 'no sharing'],
+    ['No recovery', 'A robot that stops making progress asks for help at once instead of waiting, backing up and replanning. On the way to the charger that leaves it stranded.', 'no recovery'],
+    ['Charge at a fixed 20 %', 'Heads home when the battery shows 20 %, wherever it is. Fine near the charger, but far away 20 % may not be enough to get back.', 'fixed 20 %'],
+  ],
+  defaults: [0, 3],
+  paused: false, sims: [],
+  panels() { return sel().length; },
+  enter() {
+    const c = $('opsCap');
+    if (sc.cap !== this.envCap) { this.envCap = sc.cap; c.value = sc.cap; c.dispatchEvent(new Event('input')); }
+    fit(); this.restart();
+  },
+  hidden: () => sc.obs.filter(o => o.hid && !(drag && drag.obs === o)),
+  fixed: () => sc.obs.filter(o => !o.hid),
+  restart() {
+    this.planKey = JSON.stringify(this.fixed());
+    this.live = new Map(this.hidden().map(o => [o, obsRec(o)]));
+    const robots = sc.robots.slice(0, +$('opsN').value);
+    const rec = [this.live.size, ...[...this.live].flatMap(([o, r]) => [...r, o.hid === 1 ? 1 : 0]),
+      sc.chargers.length, ...sc.chargers.flatMap(c => [c.x, c.y, c.th]),
+      robots.length, ...robots.flatMap(r => [r.x, r.y, r.th, r.soc, r.goals.length, ...r.goals.flatMap(g => [g.x, g.y])])];
+    W.ops_clear();
+    this.sims = sel().map(m => {
+      setInput(rec); W.ops_add(m, +$('opsCap').value, 1.5);
+      return { m, trails: robots.map(() => []), events: [], done: 0 };
+    });
+    this.logKey = null; this.lastTable = 0;
+    this.read();
+  },
+  read() {
+    this.sims.forEach((s, i) => {
+      s.done = W.ops_get(i);
+      const b = buf(0), paths = buf(1), goals = buf(2), st = buf(3);
+      s.known = buf(4); s.t = st[0]; s.robots = [];
+      for (let k = 0, o = 0; k * 13 < b.length; k++) {
+        const [x, y, th, mode, soc, charger, reached, skipped, n, driven, home, len, rev] = b.subarray(13 * k, 13 * k + 13);
+        s.robots.push({ x, y, th, mode, soc, charger, reached, skipped, n, driven, home, rev, path: paths.subarray(o, o + 2 * len), goals: [] });
+        o += 2 * len;
+      }
+      for (let k = 0; k < goals.length; k += 4) s.robots[goals[k]].goals.push({ x: goals[k + 1], y: goals[k + 2], out: goals[k + 3] });
+      s.trails.forEach((tr, k) => { W.ops_trail(i, k, tr.length / 2); for (const v of buf(5)) tr.push(v); });
+      const len = W.ops_events(i, s.events.length);
+      if (len) for (const l of textOf(len).trim().split('\n')) {
+        const e = JSON.parse(l); e.text = e.message.replace(/^\[.*?\] robot \d+ \w+: /, ''); s.events.push(e);
+      }
+    });
+  },
+  draw() {
+    if (!this.paused) { W.ops_step(+$('opsSpeed').value); this.read(); }
+    clearCanvas();
+    this.sims.forEach((s, i) => { view = panels[i] || panels[0]; this.drawSim(s); });
+    view = panels[0];
+    this.stats();
+  },
+  drawSim(s) {
+    clearCanvas(false); drawObstacles(this.fixed(), 0.35);
+    if (panels.length > 1) {
+      ctx.fillStyle = colorOf(s.m); ctx.font = 'bold 13px system-ui'; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+      ctx.fillText(this.methods[s.m][0], X(world.x0), Y(world.y1) - 4);
+    }
+    // unknown obstacles: outline until a robot has found them. The wasm side
+    // keeps them in insertion order, as does this.live
+    const at = new Map([...this.live.keys()].map((o, i) => [o, i]));
+    for (const o of sc.obs) if (o.hid) {
+      const c = o.hid === 1 ? '#a16207' : '#0891b2';
+      ctx.beginPath();
+      if (o.k === 'rect') ctx.rect(X(o.x0), Y(o.y1), (o.x1 - o.x0) * view.s, (o.y1 - o.y0) * view.s);
+      else ctx.arc(X(o.x), Y(o.y), o.r * view.s, 0, 2 * PI);
+      if (s.known[at.get(o)]) { ctx.fillStyle = c; ctx.fill(); }
+      ctx.strokeStyle = c; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    for (const c of sc.chargers) {
+      ctx.save(); ctx.translate(X(c.x + 0.35 * Math.cos(c.th)), Y(c.y + 0.35 * Math.sin(c.th))); ctx.rotate(-c.th);
+      ctx.fillStyle = '#16a34a'; ctx.fillRect(-0.1 * view.s, -0.45 * view.s, 0.2 * view.s, 0.9 * view.s); ctx.restore();
+    }
+    s.robots.forEach((r, k) => {
+      const c = OPS_COL[k];
+      polyline(s.trails[k], 2, c + '40', 2);
+      polyline(r.path, 2, c + 'cc', 2, [6, 4]);
+      if (r.rev) polyline(r.path.subarray(0, 2 * r.rev), 2, C.rev, 3);
+      r.goals.forEach((g, j) => {
+        disc(g.x, g.y, Math.max(0.24, 7 / view.s), g.out === 1 ? '#d4d4d4' : '#fff', g.out === 2 ? C.goal : g.out === 1 ? '#a3a3a3' : c, 2);
+        ctx.fillStyle = g.out === 2 ? C.goal : g.out === 1 ? '#737373' : c; ctx.font = 'bold 10px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(g.out === 2 ? '×' : j + 1, X(g.x), Y(g.y) + 0.5);
+      });
+    });
+    s.robots.forEach((r, k) => {
+      const c = OPS_COL[k];
+      robotDisc(r.x, r.y, r.th, 0.35, r.mode === 5 ? '#6b7280' : c);
+      const w = Math.max(18, Math.min(30, 0.9 * view.s)), x = X(r.x) - w / 2, y = Y(r.y) - 0.35 * view.s - 11;
+      ctx.fillStyle = '#fff'; ctx.strokeStyle = '#374151'; ctx.lineWidth = 1;
+      ctx.fillRect(x, y, w, 6); ctx.fillStyle = r.soc < 0.2 ? C.goal : r.soc < 0.4 ? C.people : C.start;
+      ctx.fillRect(x, y, w * r.soc, 6); ctx.strokeRect(x, y, w, 6);
+    });
+    // latest notification of each robot, for 6 simulated seconds
+    s.robots.forEach((r, k) => {
+      const e = s.events.findLast(e => e.robot === k && e.severity !== 'info');
+      if (!e || (s.t - e.t_s > 6 && r.mode !== 5)) return;
+      ctx.font = '600 11px system-ui';
+      const w = ctx.measureText(e.text).width + 12, x = Math.max(view.px + 4, Math.min(view.px + view.w - w - 4, X(r.x) - w / 2)), y = Y(r.y) - 0.35 * view.s - 32;
+      ctx.fillStyle = e.severity === 'critical' ? '#dc2626' : '#b45309';
+      ctx.beginPath(); ctx.roundRect(x, y, w, 17, 5); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(e.text, x + 6, y + 9);
+    });
+  },
+  stats() {
+    const now = performance.now();
+    if (now - (this.lastTable || 0) < 160) return;
+    this.lastTable = now;
+    const sum = (s, f) => s.robots.reduce((a, r) => a + f(r), 0);
+    const ss = this.sims, jobs = ss.map(s => sum(s, r => r.reached)), calls = ss.map(s => s.events.filter(e => e.severity === 'critical').length);
+    const bj = best(jobs, false), bc = best(calls), bt = best(ss.map(s => s.done ? s.t : null));
+    const out = ss.map((s, i) => {
+      const lost = sum(s, r => r.mode === 5);
+      return { m: s.m, cells: [short(s.m), `${jobs[i] === bj ? `<b>${jobs[i]}</b>` : jobs[i]}/${sum(s, r => r.n)}`,
+        lost ? `<span class="bad">${lost}</span>` : '0', calls[i] === bc ? `<b>${calls[i]}</b>` : calls[i],
+        s.done ? fmt(s.t, 0, ' s', bt) : `${s.t.toFixed(0)} s…`] };
+    });
+    const f = ss.find(s => s.m === focus()) || ss[0];
+    out.extra = '<table class="res" style="margin-top:8px"><tr><th></th><th>robot</th><th>state</th><th>battery</th><th>to charger</th></tr>' + f.robots.map((r, k) =>
+      `<tr><td><span class="dot" style="background:${OPS_COL[k]}"></span></td><td>${k}</td><td>${r.mode === 5 ? '<span class="bad">stranded</span>' : OPS_MODE[r.mode]}</td><td>${(r.soc * 100).toFixed(0)} %</td><td>${r.mode === 2 || r.mode === 4 ? 'docked' : isFinite(r.home) ? r.home.toFixed(1) + ' m' : '<span class="bad">no way</span>'}</td></tr>`).join('') + '</table>';
+    out.note = 'Lost = stranded robots. Calls = times an operator was called. Below: robots of the focused policy.';
+    table(['policy', 'jobs', 'lost', 'calls', 'time'], out);
+    const key = `${f.m}:${f.events.length}`;
+    if (key !== this.logKey) {
+      this.logKey = key;
+      $('opsLog').innerHTML = f.events.slice(-60).reverse().map(e =>
+        `<div class="${e.severity}"><i>${e.t_s.toFixed(0)} s</i><span class="dot" style="background:${OPS_COL[e.robot]}"></span><span>${esc(e.text)}</span></div>`).join('');
+    }
+  },
+  handles() { return sc.robots.slice(0, +$('opsN').value).flatMap(r => r.goals); },
+  onDrag() { this.moved = true; },
+  onDrop() { if (this.moved) this.restart(); this.moved = false; },
+  onClick(p) {
+    // the robot of the focused fleet nearest to the click gets the job, in every panel
+    const f = this.sims.find(s => s.m === focus()) || this.sims[0];
+    const near = f.robots.map((r, k) => [r.mode === 5 ? Infinity : hypot(r.x - p.x, r.y - p.y), k]).sort((a, b) => a[0] - b[0])[0];
+    if (!isFinite(near[0])) { toast('all robots are stranded: restart'); return; }
+    W.ops_add_goal(near[1], p.x, p.y);
+    toast(`job sent to robot ${near[1]}`);
+  },
+  newObs(o) { const v = +$('opsKind').value; if (v) o.hid = v; },
+  onEdit() {
+    if (JSON.stringify(this.fixed()) !== this.planKey) { this.restart(); return; }
+    const now = new Set(sc.obs.filter(o => o.hid));
+    for (const [o, r] of [...this.live]) if (!now.has(o)) { W.ops_remove_hidden(...r); this.live.delete(o); }
+    for (const o of now) if (!this.live.has(o)) {
+      const near = r => o.k === 'rect' ? hypot(Math.max(o.x0 - r.x, 0, r.x - o.x1), Math.max(o.y0 - r.y, 0, r.y - o.y1)) : hypot(o.x - r.x, o.y - r.y) - o.r;
+      if (this.sims.some(s => s.robots.some(r => near(r) < 0.36))) { sc.obs.splice(sc.obs.indexOf(o), 1); toast('a robot is standing there'); continue; }
+      this.live.set(o, obsRec(o)); W.ops_add_hidden(...obsRec(o), o.hid === 1 ? 1 : 0);
+    }
+    this.read();
+  },
+  onSelect() { fit(); this.restart(); },
+  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy.`,
+  legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger']],
+};
+
 // ------------------------------------------------------------------ CLEAN task (coverage, patrol)
 const cleanT = {
   label: 'Cleaning & patrol',
@@ -1350,7 +1551,7 @@ const dynT = {
   legend: [['rgba(29,36,51,0.45)', 'reference tool path'], ['#cbd5e1', 'reference pose'], ['#f59e0b', 'payload'], ['rgba(220,38,38,0.6)', 'torque limit']],
 };
 
-const TASKS = { path: pathT, car: carT, local: localT, multi: multiT, clean: cleanT, arm: armT, dyn: dynT };
+const TASKS = { path: pathT, car: carT, local: localT, multi: multiT, ops: opsT, clean: cleanT, arm: armT, dyn: dynT };
 const T = () => TASKS[task];
 
 // ------------------------------------------------------------------ pointer interaction
@@ -1377,6 +1578,7 @@ cv.addEventListener('pointerdown', e => {
   }
   if (tool === 'rect' || tool === 'circle') {
     const o = tool === 'rect' ? { k: 'rect', x0: w.x, y0: w.y, x1: w.x, y1: w.y } : D(w.x, w.y, 0.05);
+    T().newObs?.(o);
     sc.obs.push(o); drag = { obs: o, from: w, panel: view };
     return;
   }
@@ -1527,6 +1729,11 @@ $('crowdStart').onclick = () => multiT.restart();
 $('crowdScen').onchange = () => multiT.restart();
 $('crowdN').addEventListener('change', () => multiT.restart());
 $('crowdPause').onclick = e => { multiT.paused = !multiT.paused; e.target.textContent = multiT.paused ? 'Resume' : 'Pause'; };
+
+bindRange('opsN'); bindRange('opsCap'); bindRange('opsSpeed', v => v + '×');
+for (const id of ['opsN', 'opsCap']) $(id).addEventListener('change', () => opsT.restart());
+$('opsStart').onclick = () => opsT.restart();
+$('opsPause').onclick = e => { opsT.paused = !opsT.paused; e.target.textContent = opsT.paused ? 'Resume' : 'Pause'; };
 
 bindRange('cRadius', v => v.toFixed(2)); bindRange('tool', v => v.toFixed(2)); bindRange('cSpeed', v => v + '×');
 for (const id of ['cRadius', 'tool']) $(id).addEventListener('change', () => cleanT.plan());
