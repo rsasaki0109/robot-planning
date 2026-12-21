@@ -1,5 +1,6 @@
 //! Animated GIFs of planning **by task**: goal reaching, charging, cleaning
-//! coverage, patrol, moving-target following, parking and pick-and-place.
+//! coverage, patrol, moving-target following, parking, pick-and-place, multi-robot
+//! planning and unattended fleet operation.
 //!
 //! ```bash
 //! cargo run --release --features render --example task_gallery   # writes out/tasks/*.gif
@@ -722,9 +723,183 @@ fn multi_robot_prioritized() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Unattended operation: energy-budgeted return to charge, dead-end back-out,
+/// recovery from an invisible obstacle and fleet notifications.
+fn operations() -> std::io::Result<()> {
+    use robo_planning::events::Severity;
+    use robo_planning::geometry::Obstacle;
+    use robo_planning::mission::Mode;
+    let mut fleet = scenes::ops_demo();
+    let r = fleet.cfg.robot_radius_m;
+    let (w, h) = (1040u32, 500u32);
+    let mut gif = GifWriter::create(format!("{OUT}/operations.gif"), w, h)?;
+    let v = View::fit(fleet.world.map.min, fleet.world.map.max, 8.0, 38.0, 620.0, 372.0);
+    let robot_col = [colors::BLUE, colors::PURPLE];
+    let sev_col = |s: Severity| match s {
+        Severity::Info => colors::INK,
+        Severity::Warning => colors::ORANGE,
+        Severity::Critical => colors::RED,
+    };
+    let mut hold = 0;
+    loop {
+        let finished = fleet.all_finished();
+        let busy = fleet
+            .robots
+            .iter()
+            .any(|r| matches!(r.mode, Mode::Working | Mode::Returning | Mode::Recovering));
+        let n_log = fleet.log.len();
+        for _ in 0..if finished {
+            0
+        } else if busy {
+            4
+        } else {
+            30
+        } {
+            fleet.step();
+        }
+        let fresh = fleet.log.len() > n_log;
+        let mut c = Canvas::new(w, h);
+        title(&mut c, "UNATTENDED FLEET: AUTO-CHARGE, DEAD ENDS, RECOVERY, ALERTS");
+        c.map(&v, &fleet.world.map);
+        // hidden obstacles: ghosts until someone posts them on the blackboard
+        for hd in &fleet.world.hidden {
+            let known = fleet.board.reports.iter().any(|rp| rp.obstacle == hd.obstacle);
+            let col = if hd.visible { colors::BROWN } else { colors::TEAL };
+            if let Obstacle::Rect { min, max } = hd.obstacle {
+                let pts = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y), min];
+                if known {
+                    c.polygon(&v, &pts, col);
+                } else {
+                    c.polyline(&v, &pts, col.alpha(110), 1.5);
+                }
+            }
+        }
+        for (i, ch) in fleet.world.chargers.iter().enumerate() {
+            c.oriented_box(&v, Pose2::new(ch.x - 0.2, ch.y, ch.theta_rad), 0.3, 1.0, colors::GREEN);
+            if let Some(owner) = fleet.board.charger_claims[i] {
+                let (x, y) = v.px(ch.pos());
+                c.ring_px(x, y, 0.75 * v.scale(), robot_col[owner], 2.0);
+            }
+        }
+        // where things happened
+        for e in &fleet.log {
+            if let Some(p) = e.kind.at() {
+                if e.severity() >= Severity::Warning {
+                    let (x, y) = v.px(p);
+                    let col = sev_col(e.severity());
+                    c.polyline_px(&[(x - 5.0, y - 5.0), (x + 5.0, y + 5.0)], col, 2.5);
+                    c.polyline_px(&[(x - 5.0, y + 5.0), (x + 5.0, y - 5.0)], col, 2.5);
+                }
+            }
+        }
+        for (k, rb) in fleet.robots.iter().enumerate() {
+            let col = robot_col[k];
+            for (gi, g) in rb.goals.iter().enumerate() {
+                let gc = match rb.outcome[gi] {
+                    Some(true) => colors::GREY,
+                    Some(false) => colors::RED,
+                    None => col,
+                };
+                let (x, y) = v.px(*g);
+                c.ring_px(x, y, 6.0, gc, 2.0);
+                c.text(x + 7.0, y - 12.0, &format!("{}", gi + 1), 1.3, gc);
+            }
+            c.polyline(&v, &rb.trail, col.alpha(70), 1.5);
+            if !rb.is_finished() && rb.mode != Mode::Charging {
+                let rem = rb.remaining_path();
+                let split = (rb.reverse_until.saturating_sub(rb.wp) + 1).min(rem.len());
+                c.polyline(&v, &rem[..split], colors::RED, 2.5);
+                c.polyline(&v, &rem[split.saturating_sub(1)..], col.alpha(160), 2.0);
+            }
+            c.disc_robot(&v, rb.pose, r, col);
+        }
+        // legend under the map
+        let ly = 420.0;
+        c.text(12.0, ly, "PALLET (SEEN BY LIDAR)", 1.3, colors::BROWN);
+        c.text(200.0, ly, "GLASS (FOUND BY CONTACT)", 1.3, colors::TEAL);
+        c.text(400.0, ly, "RED PATH = REVERSING", 1.3, colors::RED);
+        c.text(
+            12.0,
+            ly + 16.0,
+            "GHOST OUTLINE = NOT YET KNOWN; FILLED = POSTED TO THE FLEET",
+            1.3,
+            colors::GREY,
+        );
+        c.text(12.0, ly + 32.0, "X = WARNING / ALERT LOCATION", 1.3, colors::ORANGE);
+        c.text(470.0, ly + 26.0, &format!("T {:5.1} S", fleet.t_s), 2.0, colors::INK);
+        // side panel: robot status
+        let px = 640.0;
+        for (k, rb) in fleet.robots.iter().enumerate() {
+            let y0 = 40.0 + k as f32 * 66.0;
+            let col = robot_col[k];
+            c.circle_px(px + 8.0, y0 + 8.0, 7.0, col);
+            c.text(
+                px + 22.0,
+                y0 + 2.0,
+                &format!("ROBOT {}  {}", k, rb.mode.label()),
+                1.6,
+                col,
+            );
+            let soc = rb.battery.soc() as f32;
+            let (bx, by) = (px + 22.0, y0 + 22.0);
+            c.rect_px(bx, by, 150.0, 14.0, colors::WHITE);
+            c.polyline_px(
+                &[
+                    (bx, by),
+                    (bx + 150.0, by),
+                    (bx + 150.0, by + 14.0),
+                    (bx, by + 14.0),
+                    (bx, by),
+                ],
+                colors::INK,
+                1.5,
+            );
+            let bc = if soc < 0.3 { colors::RED } else { colors::GREEN };
+            c.rect_px(bx + 2.0, by + 2.0, 146.0 * soc, 10.0, bc);
+            c.text(bx + 158.0, by + 2.0, &format!("{:3.0}%", soc * 100.0), 1.4, colors::INK);
+            let home = rb.distance_home_m(&fleet.cfg);
+            let where_ = match (rb.mode, rb.charger) {
+                (Mode::Charging | Mode::Done, Some(ch)) => format!("AT CHARGER {ch}"),
+                _ if home.is_finite() => format!("CHARGER {home:.1} M AWAY"),
+                _ => "NO WAY HOME".into(),
+            };
+            c.text(
+                px + 22.0,
+                y0 + 42.0,
+                &format!("GOALS {}/{}  {}", rb.reached(), rb.goals.len(), where_),
+                1.3,
+                colors::INK,
+            );
+        }
+        // event ticker
+        let ty = 180.0;
+        c.text(px, ty, "NOTIFICATIONS", 1.6, colors::INK);
+        let shown: Vec<_> = fleet.log.iter().filter(|e| e.kind.key() != "mission_started").collect();
+        for (i, e) in shown.iter().rev().take(16).enumerate() {
+            let msg = e.message();
+            let body = msg.split_once("] ").map_or(msg.as_str(), |x| x.1);
+            let body = body
+                .replacen("info: ", "", 1)
+                .replacen("warning: ", "", 1)
+                .replacen("critical: ", "", 1);
+            let line = format!("{:5.1} {}", e.t_s, body);
+            let line: String = line.chars().take(54).collect();
+            c.text(px, ty + 20.0 + i as f32 * 18.0, &line, 1.2, sev_col(e.severity()));
+        }
+        gif.frame(&c, if fresh { DELAY * 3 } else { DELAY })?;
+        if finished {
+            hold += 1;
+            if hold > 15 {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     type Job = fn() -> std::io::Result<()>;
-    let jobs: [(&str, Job); 10] = [
+    let jobs: [(&str, Job); 11] = [
         ("goal_reaching", goal_reaching),
         ("charging", charging),
         ("cleaning", cleaning),
@@ -735,6 +910,7 @@ fn main() -> std::io::Result<()> {
         ("parallel_parking", parallel_parking),
         ("multi_robot_rvo", multi_robot_rvo),
         ("multi_robot_prioritized", multi_robot_prioritized),
+        ("operations", operations),
     ];
     let only: Vec<String> = std::env::args().skip(1).collect();
     for (name, job) in jobs {

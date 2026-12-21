@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>robo-planning playground</title>
-<meta name="description" content="Play with motion planners in the browser: A*, Theta*, RRT*, PRM, Hybrid A*, Reeds-Shepp, DWA, reciprocal velocity obstacles, prioritized planning, coverage, patrol tours and arm planning, compiled from Rust to WebAssembly.">
+<meta name="description" content="Play with motion planners in the browser: A*, Theta*, RRT*, PRM, Hybrid A*, Reeds-Shepp, DWA, reciprocal velocity obstacles, prioritized planning, unattended fleets that recharge and recover by themselves, coverage, patrol tours and arm planning, compiled from Rust to WebAssembly.">
 <style>
   :root {
     --bg: #f4f3ef; --panel: #fff; --ink: #1d2433; --muted: #6b7280; --line: #e3e1da;
@@ -63,6 +63,12 @@
   table.res b { color: #15803d; }
   .bad { color: #dc2626; }
   .note { color: var(--muted); font-size: 12px; margin-top: 6px; white-space: normal; }
+  #opsLog { max-height: 260px; overflow-y: auto; font-size: 12px; background: var(--bg); border-radius: 8px; padding: 6px 10px; }
+  #opsLog div { display: flex; gap: 6px; align-items: baseline; padding: 1px 0; }
+  #opsLog i { font-style: normal; color: var(--muted); width: 42px; flex: none; text-align: right; font-variant-numeric: tabular-nums; }
+  #opsLog .dot { width: 8px; height: 8px; }
+  #opsLog .warning { color: #b45309; }
+  #opsLog .critical { color: #dc2626; font-weight: 600; }
   #toast { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 6px 12px; border-radius: 999px; font-size: 13px; pointer-events: none; opacity: 0; transition: opacity .2s; }
   #toast.show { opacity: .92; }
   @media (max-width: 760px) {
@@ -144,6 +150,18 @@
       <div class="btns"><button class="primary" id="crowdStart">Restart</button><button id="crowdPause">Pause</button></div>
     </section>
 
+    <!-- unattended fleet -->
+    <section data-for="ops" class="hidden">
+      <h2>Settings</h2>
+      <div class="row"><label>I draw</label>
+        <select id="opsKind"><option value="1">unknown obstacles</option><option value="2">glass (unseen by lidar)</option><option value="0">floor plan (restarts)</option></select>
+      </div>
+      <div class="row"><label>Robots</label><input type="range" id="opsN" min="1" max="3" step="1" value="2"><output id="opsNO"></output></div>
+      <div class="row"><label>Battery [Wh]</label><input type="range" id="opsCap" min="40" max="240" step="10" value="120"><output id="opsCapO"></output></div>
+      <div class="row"><label>Sim speed</label><input type="range" id="opsSpeed" min="1" max="10" step="1" value="1"><output id="opsSpeedO"></output></div>
+      <div class="btns"><button class="primary" id="opsStart">Restart</button><button id="opsPause">Pause</button></div>
+    </section>
+
     <!-- cleaning and patrol -->
     <section data-for="clean" class="hidden">
       <h2>Settings</h2>
@@ -178,6 +196,10 @@
 
     <h2>Result</h2>
     <div class="stats" id="stats">loading WebAssembly…</div>
+    <section data-for="ops" class="hidden">
+      <h2>Notifications <span class="hint">focused policy, newest first</span></h2>
+      <div id="opsLog"></div>
+    </section>
 
     <h2>How to play</h2>
     <div class="help" id="help"></div>

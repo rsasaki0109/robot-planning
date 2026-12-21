@@ -324,6 +324,89 @@ pub fn theta_star(grid: &OccupancyGrid, start: Vec2, goal: Vec2) -> Option<GridP
     })
 }
 
+/// Multi-source Dijkstra over the 8-connected grid: path distance [m] from every
+/// cell to the nearest of `sources` (`INFINITY` where blocked or unreachable).
+///
+/// One field answers "how far is the nearest charger from here?" in O(1) for the
+/// whole map, which is what a battery monitor needs at every control step.
+pub fn distance_field(grid: &OccupancyGrid, sources: &[Vec2]) -> Vec<f64> {
+    let w = grid.width;
+    let mut d = vec![f64::INFINITY; w * grid.height];
+    let mut open = BinaryHeap::new();
+    for s in sources {
+        if let Some((ix, iy)) = grid.cell_of(*s) {
+            if !grid.is_blocked(ix as isize, iy as isize) {
+                let i = iy * w + ix;
+                d[i] = 0.0;
+                open.push(Node { f: 0.0, idx: i });
+            }
+        }
+    }
+    while let Some(Node { f, idx }) = open.pop() {
+        if f > d[idx] {
+            continue;
+        }
+        let (ix, iy) = ((idx % w) as isize, (idx / w) as isize);
+        for (dx, dy) in NEIGHBOURS {
+            let (nx, ny) = (ix + dx, iy + dy);
+            if grid.is_blocked(nx, ny)
+                || (dx != 0 && dy != 0 && (grid.is_blocked(ix + dx, iy) || grid.is_blocked(ix, iy + dy)))
+            {
+                continue;
+            }
+            let ni = ny as usize * w + nx as usize;
+            let step = if dx != 0 && dy != 0 {
+                std::f64::consts::SQRT_2
+            } else {
+                1.0
+            } * grid.resolution_m;
+            if f + step < d[ni] {
+                d[ni] = f + step;
+                open.push(Node { f: f + step, idx: ni });
+            }
+        }
+    }
+    d
+}
+
+/// Value of a [`distance_field`] at a world point (`INFINITY` outside the grid).
+pub fn field_at(grid: &OccupancyGrid, field: &[f64], p: Vec2) -> f64 {
+    grid.cell_of(p)
+        .map_or(f64::INFINITY, |(ix, iy)| field[iy * grid.width + ix])
+}
+
+/// Centre of the free cell nearest to `p` within `max_m` (ring search), or `None`.
+/// Useful when the robot's own cell became blocked after an obstacle was added
+/// next to it and a search has to start from somewhere free.
+pub fn nearest_free(grid: &OccupancyGrid, p: Vec2, max_m: f64) -> Option<Vec2> {
+    let fx = ((p.x - grid.origin.x) / grid.resolution_m).floor() as isize;
+    let fy = ((p.y - grid.origin.y) / grid.resolution_m).floor() as isize;
+    let rmax = (max_m / grid.resolution_m).ceil() as isize;
+    for r in 0..=rmax {
+        let mut best: Option<(f64, Vec2)> = None;
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs() != r && dy.abs() != r {
+                    continue;
+                }
+                let (x, y) = (fx + dx, fy + dy);
+                if grid.is_blocked(x, y) {
+                    continue;
+                }
+                let c = grid.cell_center(x as usize, y as usize);
+                let d = c.dist(p);
+                if best.is_none_or(|(b, _)| d < b) {
+                    best = Some((d, c));
+                }
+            }
+        }
+        if let Some((_, c)) = best {
+            return Some(c);
+        }
+    }
+    None
+}
+
 /// Removes intermediate waypoints that have line of sight to each other on the map
 /// (string pulling), keeping `margin_m` clearance.
 pub fn prune_line_of_sight(map: &Map2D, path: &[Vec2], margin_m: f64) -> Vec<Vec2> {
@@ -386,5 +469,19 @@ mod tests {
         let p = prune_line_of_sight(&map(), &a.points, 0.2);
         assert!(p.len() < 6);
         assert!(p.windows(2).all(|w| map().segment_free(w[0], w[1], 0.2, 0.05)));
+    }
+
+    #[test]
+    fn distance_field_matches_astar_and_nearest_free() {
+        let g = OccupancyGrid::from_map(&map(), 0.1, 0.2);
+        let (a, b) = (Vec2::new(9.0, 1.0), Vec2::new(1.0, 9.0));
+        let f = distance_field(&g, &[a, b]);
+        let p = Vec2::new(1.0, 1.0);
+        let da = astar(&g, p, a).unwrap().cost_m;
+        let db = astar(&g, p, b).unwrap().cost_m;
+        assert!((field_at(&g, &f, p) - da.min(db)).abs() < 0.11);
+        assert!(field_at(&g, &f, Vec2::new(4.5, 4.0)).is_infinite());
+        let q = nearest_free(&g, Vec2::new(4.5, 4.0), 2.0).unwrap();
+        assert!(map().is_free(q, 0.2) && q.dist(Vec2::new(4.5, 4.0)) < 0.9);
     }
 }
