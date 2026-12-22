@@ -9,6 +9,8 @@
 //!   it so; it docks, charges to [`ReturnPolicy::resume_soc`] and resumes at the
 //!   goal it left. Chargers are claimed on the shared [`Blackboard`] so two
 //!   robots do not head for the same dock; after the last goal it goes home;
+//! * **makes way**: robots never drive into each other; one drives around the
+//!   other or, where there is no room for that, backs out to where it can pass;
 //! * **waits its turn** when every charger is taken: it queues (lowest battery
 //!   first, idle robots last) at a place where it blocks nobody, leaves work a
 //!   little earlier when a wait is expected, and a robot that is charged and has
@@ -118,6 +120,9 @@ pub struct MissionConfig {
     /// wait for a taken charger and clear the dock when idle; off, a robot
     /// that finds no free charger asks for help
     pub charger_queue: bool,
+    /// back out of the way when two robots cannot get past each other; off, they
+    /// only try to drive around one another
+    pub pull_over: bool,
 }
 
 impl Default for MissionConfig {
@@ -138,6 +143,7 @@ impl Default for MissionConfig {
             ladder: RecoveryLadder::default(),
             share_reports: true,
             charger_queue: true,
+            pull_over: true,
         }
     }
 }
@@ -153,6 +159,8 @@ pub enum Mode {
     Charging,
     /// running a timed recovery behaviour
     Recovering,
+    /// out of the way (or on the way there) to let another robot pass
+    Yielding,
     /// waiting for a free charger, or driving to the place to wait
     Queued,
     /// mission over, driving away from a charger another robot needs
@@ -171,6 +179,7 @@ impl Mode {
             Mode::Returning => "RETURNING",
             Mode::Charging => "CHARGING",
             Mode::Recovering => "RECOVERING",
+            Mode::Yielding => "YIELDING",
             Mode::Queued => "QUEUED",
             Mode::Clearing => "CLEARING",
             Mode::Done => "DONE",
@@ -227,17 +236,62 @@ pub struct Robot {
     /// already asked for help with a critical battery while waiting
     called_critical: bool,
     blocked_by: Option<usize>,
+    /// how often another robot has kept it from getting on, lately
     standoff: usize,
+    /// last time another robot was in the way [s]
+    blocked_t: f64,
+    /// while yielding: the robot let through, and where the two met
+    yield_to: Option<(usize, Vec2)>,
 }
 
 /// Another robot as seen by one robot.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Other {
     id: usize,
     pos: Vec2,
     /// not going to move by itself (charging, done, stranded, waiting)
     parked: bool,
+    /// on its way out of our way
+    yielding: bool,
+    /// where it is about to drive: the next [`LOOKAHEAD_M`] of its path
+    ahead: Vec<Vec2>,
 }
+
+impl Other {
+    fn new(r: &Robot) -> Self {
+        let parked = match r.mode {
+            Mode::Working | Mode::Returning => false,
+            Mode::Queued | Mode::Clearing | Mode::Yielding => r.wp >= r.path.len(),
+            _ => true,
+        };
+        let mut ahead = Vec::new();
+        if !parked {
+            let path = crate::trajectory::densify(&r.remaining_path(), 0.2);
+            let mut s = 0.0;
+            for (k, p) in path.iter().enumerate() {
+                s += if k > 0 { p.dist(path[k - 1]) } else { 0.0 };
+                if s > LOOKAHEAD_M {
+                    break;
+                }
+                ahead.push(*p);
+            }
+        }
+        Self {
+            id: r.id,
+            pos: r.pose.pos(),
+            parked,
+            yielding: r.mode == Mode::Yielding,
+            ahead,
+        }
+    }
+}
+
+/// How much of the other robots' paths a robot pulling over keeps clear [m].
+const LOOKAHEAD_M: f64 = 10.0;
+/// Longest wait for the other robot to pass [s].
+const YIELD_MAX_S: f64 = 20.0;
+/// Driving this long without another robot in the way ends a standoff [s].
+const STANDOFF_OVER_S: f64 = 15.0;
 
 /// Progress windows without getting past another robot before an operator is called.
 const STANDOFF_HELP: usize = 10;
@@ -309,6 +363,8 @@ impl Robot {
             called_critical: false,
             blocked_by: None,
             standoff: 0,
+            blocked_t: 0.0,
+            yield_to: None,
         };
         r.rebuild(world, cfg);
         r
@@ -743,6 +799,10 @@ impl Robot {
     }
 
     fn replan(&mut self, t: f64, world: &World, cfg: &MissionConfig, board: &mut Blackboard, out: &mut Out) {
+        if self.mode == Mode::Yielding {
+            self.mode = self.resume_mode;
+            self.yield_to = None;
+        }
         if self.is_reversing() {
             // finish the reverse manoeuvre in progress (undocking, backing out) first
             let prefix = self.reverse_rest();
@@ -786,6 +846,47 @@ impl Robot {
 
     /// Replaces the stretch of path near the robot at `other` by a detour
     /// around it (planned on a copy of the known map; nothing is posted).
+    /// Drives to the nearest place that is off the paths of all other robots and
+    /// waits there for `to` to pass; in reverse where there is no room to turn.
+    fn pull_over(&mut self, t: f64, to: usize, others: &[Other], cfg: &MissionConfig) -> bool {
+        let r = cfg.robot_radius_m;
+        let mut tmp = self.known.clone();
+        for o in others {
+            tmp = tmp.circle(o.pos.x, o.pos.y, r + 0.15);
+        }
+        let grid = OccupancyGrid::from_map(&tmp, cfg.grid_res_m, r);
+        let p = self.pose.pos();
+        let Some(s) = nearest_free(&grid, p, 1.0) else {
+            return false;
+        };
+        let d = distance_field(&grid, &[s]);
+        let mut order: Vec<usize> = (0..d.len()).filter(|&i| d[i] < LOOKAHEAD_M).collect();
+        order.sort_by(|a, b| d[*a].total_cmp(&d[*b]));
+        let clear = 2.0 * r + 0.2;
+        let bay = order
+            .into_iter()
+            .map(|i| grid.cell_center(i % grid.width, i / grid.width))
+            .find(|c| others.iter().all(|o| o.ahead.iter().all(|q| q.dist(*c) >= clear)));
+        let Some(gp) = bay.and_then(|b| astar(&grid, s, b)) else {
+            return false;
+        };
+        let mut path = vec![p];
+        path.extend(prune_line_of_sight(&tmp, &gp.points, r));
+        let first = path.iter().find(|q| q.dist(p) > 0.05).map_or(0.0, |q| {
+            (q.x - p.x) * self.pose.theta_rad.cos() + (q.y - p.y) * self.pose.theta_rad.sin()
+        });
+        if first < 0.0 && self.known.clearance(p) < cfg.turn_clearance_m {
+            self.set_path(path, Vec::new());
+        } else {
+            self.set_path(Vec::new(), path);
+        }
+        self.resume_mode = self.mode;
+        self.mode = Mode::Yielding;
+        self.yield_to = Some((to, p));
+        self.wait_until = t + YIELD_MAX_S;
+        true
+    }
+
     /// `parked`: robots that will not move out of the way either.
     fn detour_around(&mut self, other: Vec2, parked: &[Vec2], cfg: &MissionConfig) -> bool {
         let rem = crate::trajectory::densify(&self.remaining_path(), 0.2);
@@ -984,6 +1085,20 @@ impl Robot {
                 self.mode = self.resume_mode;
                 self.monitor.reset();
             }
+            Mode::Yielding => {
+                self.blocked_t = t;
+                // the other one is past the place where they met, or not coming
+                let clear = 2.0 * cfg.robot_radius_m + 0.2;
+                let passed = self.yield_to.is_none_or(|(id, met)| {
+                    others
+                        .iter()
+                        .find(|o| o.id == id)
+                        .is_none_or(|o| o.parked || o.ahead.iter().all(|q| q.dist(met) > clear))
+                });
+                if passed || t >= self.wait_until {
+                    self.replan(t, world, cfg, board, out);
+                }
+            }
             Mode::Queued => {
                 // its turn?
                 let entry = board.queue.iter().find(|q| q.robot == self.id);
@@ -1120,8 +1235,10 @@ impl Robot {
         if let Some(j) = self.blocked_by {
             // another robot in the way: the one with the higher id gives way by
             // detouring around it while the other waits; around a parked robot,
-            // or after a long standoff, either one detours. If that goes on, the
-            // operator hears about it once.
+            // or after a long standoff, either one detours. When that does not
+            // help, one of them backs out to where the other can pass. If it
+            // still goes on, the operator hears about it once.
+            self.blocked_t = t;
             if self.monitor.update(t, self.remaining_m()) {
                 self.monitor.reset();
                 self.standoff += 1;
@@ -1136,7 +1253,20 @@ impl Robot {
                     );
                 }
                 if let Some(o) = others.iter().find(|o| o.id == j) {
-                    if self.id > j || o.parked || self.standoff >= 3 {
+                    let mine = self.id > j || self.standoff >= 5;
+                    if self.mode == Mode::Yielding {
+                        // no way out here: try again from the start
+                        self.replan(t, world, cfg, board, out);
+                    } else if o.yielding && !o.parked {
+                        // it is already making room
+                    } else if cfg.pull_over
+                        && !o.parked
+                        && mine
+                        && self.standoff >= 3
+                        && self.pull_over(t, j, others, cfg)
+                    {
+                        self.emit(out, t, EventKind::PullingOver { to: j });
+                    } else if self.id > j || o.parked || self.standoff >= 3 {
                         let parked: Vec<Vec2> = others.iter().filter(|o| o.parked).map(|o| o.pos).collect();
                         if self.detour_around(o.pos, &parked, cfg) || self.detour_around(o.pos, &[], cfg) {
                             self.emit(out, t, EventKind::GivingWay { to: j });
@@ -1146,7 +1276,13 @@ impl Robot {
             }
             return;
         }
-        self.standoff = 0;
+        if t - self.blocked_t > STANDOFF_OVER_S {
+            self.standoff = 0;
+        }
+        if self.mode == Mode::Yielding && self.monitor.update(t, self.remaining_m()) {
+            self.replan(t, world, cfg, board, out);
+            return;
+        }
         if self.monitor.update(t, self.remaining_m()) {
             self.emit(
                 out,
@@ -1375,6 +1511,7 @@ impl Fleet {
         match r.mode {
             Mode::Done if r.charger.is_some() => r.mode = Mode::Charging,
             Mode::Done | Mode::Clearing => r.dispatch = true,
+            Mode::Yielding | Mode::Recovering if r.resume_mode == Mode::Clearing => r.dispatch = true,
             _ => {}
         }
         self.pick_waiting_spots();
@@ -1384,20 +1521,7 @@ impl Fleet {
         self.t_s += self.cfg.dt_s;
         for i in 0..self.robots.len() {
             let mut out = Vec::new();
-            let others: Vec<Other> = self
-                .robots
-                .iter()
-                .filter(|r| r.id != i)
-                .map(|r| Other {
-                    id: r.id,
-                    pos: r.pose.pos(),
-                    parked: match r.mode {
-                        Mode::Working | Mode::Returning => false,
-                        Mode::Queued | Mode::Clearing => r.wp >= r.path.len(),
-                        _ => true,
-                    },
-                })
-                .collect();
+            let others: Vec<Other> = self.robots.iter().filter(|r| r.id != i).map(Other::new).collect();
             self.robots[i].step(
                 self.t_s,
                 &self.world,
@@ -1689,6 +1813,59 @@ mod tests {
         assert_eq!(of("charger_yielded")[0], 0);
         assert!(f.robots.iter().all(|r| r.mode == Mode::Done));
         assert_eq!(f.robots[1].reached(), 3);
+    }
+
+    /// Two rooms joined by one 6 m long, 1.2 m wide corridor.
+    fn corridor(pull_over: bool, robots: usize) -> Fleet {
+        let w = World {
+            map: Map2D::new(Vec2::new(0.0, 0.0), Vec2::new(20.0, 10.0))
+                .rect(7.0, 0.0, 13.0, 4.4)
+                .rect(7.0, 5.6, 13.0, 10.0),
+            hidden: Vec::new(),
+            chargers: vec![
+                Pose2::new(0.5, 2.0, PI),
+                Pose2::new(0.5, 8.0, PI),
+                Pose2::new(19.5, 2.0, 0.0),
+                Pose2::new(19.5, 8.0, 0.0),
+            ],
+            waiting: Vec::new(),
+        };
+        let mut c = cfg();
+        c.pull_over = pull_over;
+        let mut f = Fleet::new(w, c);
+        for k in 0..robots {
+            let y = 2.5 + 1.7 * (k / 2) as f64;
+            let (a, b) = (Vec2::new(4.0, y), Vec2::new(16.0, y));
+            let (from, to) = if k % 2 == 0 { (a, b) } else { (b, a) };
+            f.add_robot(Pose2::new(from.x, from.y, 0.0), vec![to, from, to], 1.0);
+        }
+        f
+    }
+
+    #[test]
+    fn robots_pass_each_other_in_a_one_lane_corridor() {
+        for robots in [2, 4] {
+            let mut f = corridor(true, robots);
+            while f.t_s < 1500.0 && !f.all_finished() {
+                f.step();
+                for i in 0..robots {
+                    for j in 0..i {
+                        assert!(f.robots[i].pose.pos().dist(f.robots[j].pose.pos()) >= 0.7);
+                    }
+                }
+            }
+            let log: Vec<String> = f.log.iter().map(|e| e.message()).collect();
+            assert!(
+                f.robots.iter().all(|r| r.mode == Mode::Done && r.reached() == 3),
+                "{robots} robots, t {}: {log:#?}",
+                f.t_s
+            );
+            assert!(!f.events("pulling_over").is_empty());
+        }
+        // without it they stand nose to nose and an operator has to come
+        let mut f = corridor(false, 2);
+        assert!(!f.run(600.0));
+        assert!(!f.events("needs_assistance").is_empty());
     }
 
     #[test]
