@@ -65,6 +65,16 @@ pub enum EventKind {
         /// path length [m]
         distance_m: f64,
     },
+    /// every charger it could use is taken: waiting its turn
+    WaitingForCharger {
+        /// robots that go before it
+        ahead: usize,
+    },
+    /// fully charged with nothing to do: makes room for a waiting robot
+    ChargerYielded {
+        /// charger index
+        charger: usize,
+    },
     /// docked and charging
     Docked {
         /// charger index
@@ -141,6 +151,8 @@ impl EventKind {
             EventKind::GoalSkipped { .. } => "goal_skipped",
             EventKind::BatteryLow { .. } => "battery_low",
             EventKind::ReturningToCharger { .. } => "returning_to_charger",
+            EventKind::WaitingForCharger { .. } => "waiting_for_charger",
+            EventKind::ChargerYielded { .. } => "charger_yielded",
             EventKind::Docked { .. } => "docked",
             EventKind::Charged { .. } => "charged",
             EventKind::Resumed { .. } => "resumed",
@@ -206,6 +218,8 @@ impl Event {
             EventKind::ReturningToCharger { charger, distance_m } => {
                 format!("heading to charger {charger}, {distance_m:.1} m")
             }
+            EventKind::WaitingForCharger { ahead } => format!("waiting for a charger, {ahead} ahead"),
+            EventKind::ChargerYielded { charger } => format!("leaving charger {charger} to a waiting robot"),
             EventKind::Docked { charger } => format!("docked at charger {charger}"),
             EventKind::Charged { soc } => format!("charged to {:.0}%", soc * 100.0),
             EventKind::Resumed { goal } => format!("resuming at goal {goal}"),
@@ -355,6 +369,17 @@ pub struct AreaReport {
     pub reason: ReportReason,
 }
 
+/// A robot waiting for a charger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueEntry {
+    /// robot id
+    pub robot: usize,
+    /// lower goes first (state of charge; idle robots after working ones)
+    pub priority: f64,
+    /// chargers it can reach
+    pub usable: Vec<usize>,
+}
+
 /// Shared fleet memory.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Blackboard {
@@ -362,6 +387,12 @@ pub struct Blackboard {
     pub reports: Vec<AreaReport>,
     /// robot holding each charger, if any
     pub charger_claims: Vec<Option<usize>>,
+    /// when each claimed charger should be free again [s]
+    pub charger_free_at: Vec<f64>,
+    /// robots waiting for a charger, in no particular order
+    pub queue: Vec<QueueEntry>,
+    /// waiting places taken, `(robot, place)`
+    pub spots: Vec<(usize, Vec2)>,
 }
 
 impl Blackboard {
@@ -370,6 +401,9 @@ impl Blackboard {
         Self {
             reports: Vec::new(),
             charger_claims: vec![None; n_chargers],
+            charger_free_at: vec![0.0; n_chargers],
+            queue: Vec::new(),
+            spots: Vec::new(),
         }
     }
     /// Posts a report.
@@ -397,6 +431,44 @@ impl Blackboard {
                 *c = None;
             }
         }
+    }
+    /// Enters `e.robot` into the queue or updates its entry.
+    pub fn enqueue(&mut self, e: QueueEntry) {
+        self.queue.retain(|q| q.robot != e.robot);
+        self.queue.push(e);
+    }
+    /// Takes `robot` out of the queue and gives up its waiting place.
+    pub fn leave_queue(&mut self, robot: usize) {
+        self.queue.retain(|q| q.robot != robot);
+        self.spots.retain(|s| s.0 != robot);
+    }
+    /// Robots that go before `robot` at charger `i` (ties: lower id first).
+    pub fn ahead(&self, i: usize, robot: usize, priority: f64) -> usize {
+        self.queue
+            .iter()
+            .filter(|q| q.robot != robot && q.usable.contains(&i))
+            .filter(|q| (q.priority, q.robot) < (priority, robot))
+            .count()
+    }
+    /// Expected wait [s] if `robot` went to charge now: 0 while a charger is
+    /// free and nobody waits, else until its turn, with `full_charge_s` for
+    /// each round of charging before it.
+    pub fn expected_wait_s(&self, robot: usize, t_s: f64, full_charge_s: f64) -> f64 {
+        let ahead = self.queue.iter().filter(|q| q.robot != robot).count();
+        let mut free: Vec<f64> = self
+            .charger_claims
+            .iter()
+            .zip(&self.charger_free_at)
+            .map(|(c, at)| match c {
+                Some(r) if *r != robot => (at - t_s).max(0.0),
+                _ => 0.0,
+            })
+            .collect();
+        if free.is_empty() {
+            return 0.0;
+        }
+        free.sort_by(f64::total_cmp);
+        free[ahead % free.len()] + (ahead / free.len()) as f64 * full_charge_s
     }
     /// Chargers free for `robot` (unclaimed or claimed by it).
     pub fn free_chargers(&self, robot: usize) -> Vec<usize> {
@@ -472,5 +544,31 @@ mod tests {
         assert_eq!(b.free_chargers(7), vec![0, 1]);
         b.release_chargers(7);
         assert!(b.claim_charger(0, 8));
+    }
+
+    #[test]
+    fn charger_queue() {
+        let mut b = Blackboard::new(2);
+        let entry = |robot, priority, usable: &[usize]| QueueEntry {
+            robot,
+            priority,
+            usable: usable.to_vec(),
+        };
+        b.enqueue(entry(1, 0.4, &[0, 1]));
+        b.enqueue(entry(2, 0.2, &[1]));
+        b.enqueue(entry(2, 0.3, &[1])); // replaces the entry above
+        assert_eq!(b.queue.len(), 2);
+        // robot 2 is lower on battery but cannot use charger 0
+        assert_eq!((b.ahead(0, 1, 0.4), b.ahead(1, 1, 0.4), b.ahead(1, 2, 0.3)), (0, 1, 0));
+        b.claim_charger(0, 3);
+        b.claim_charger(1, 4);
+        b.charger_free_at = vec![130.0, 110.0];
+        assert_eq!(b.expected_wait_s(1, 100.0, 60.0), 30.0);
+        assert_eq!(b.expected_wait_s(9, 100.0, 60.0), 10.0 + 60.0);
+        b.leave_queue(1);
+        b.leave_queue(2);
+        assert_eq!(b.expected_wait_s(9, 100.0, 60.0), 10.0);
+        b.release_chargers(3);
+        assert_eq!(b.expected_wait_s(9, 100.0, 60.0), 0.0);
     }
 }

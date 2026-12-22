@@ -1,8 +1,8 @@
 //! Charging / docking: choose a charger by path cost, plan to a pre-dock pose
 //! in front of it, then a straight, aligned final approach.
 
-use crate::geometry::{Map2D, Pose2, Vec2};
-use crate::grid::{astar, prune_line_of_sight, OccupancyGrid};
+use crate::geometry::{point_segment_distance, Map2D, Pose2, Vec2};
+use crate::grid::{astar, distance_field, prune_line_of_sight, OccupancyGrid};
 use crate::trajectory::{densify, spline_path, PathPoint};
 
 /// A docking plan.
@@ -85,9 +85,94 @@ pub fn plan_dock(map: &Map2D, start: Vec2, docks: &[Pose2], robot_radius_m: f64,
     })
 }
 
+/// Up to `n` places near the chargers where robots can wait for a free one
+/// without being in the way: off the docking lanes, away from `avoid` (other
+/// robots' goals), and such that with all of them occupied every place that was
+/// reachable still is, without a detour of more than a metre. Nearest first.
+pub fn waiting_spots(
+    map: &Map2D,
+    docks: &[Pose2],
+    robot_radius_m: f64,
+    standoff_m: f64,
+    avoid: &[Vec2],
+    n: usize,
+) -> Vec<Vec2> {
+    const RES: f64 = 0.2;
+    let apart = 2.0 * robot_radius_m + 0.4;
+    let lanes: Vec<(Vec2, Vec2)> = docks
+        .iter()
+        .map(|d| (d.pos(), pre_dock_pose(*d, standoff_m + 0.5).pos()))
+        .collect();
+    let pre: Vec<Vec2> = docks.iter().map(|d| pre_dock_pose(*d, standoff_m).pos()).collect();
+    let grid = OccupancyGrid::from_map(map, RES, robot_radius_m);
+    let base = distance_field(&grid, &pre);
+    let cell = |i: usize| grid.cell_center(i % grid.width, i / grid.width);
+    let mut order: Vec<usize> = (0..base.len())
+        .filter(|&i| {
+            let p = cell(i);
+            base[i].is_finite()
+                && lanes
+                    .iter()
+                    .all(|(a, b)| point_segment_distance(p, *a, *b) >= apart + 0.2)
+                && avoid.iter().all(|a| a.dist(p) >= apart + 0.2)
+        })
+        .collect();
+    order.sort_by(|a, b| base[*a].total_cmp(&base[*b]));
+    let mut spots: Vec<Vec2> = Vec::new();
+    let mut rejected: Vec<Vec2> = Vec::new();
+    let mut parked = map.clone();
+    for i in order {
+        if spots.len() == n {
+            break;
+        }
+        let p = cell(i);
+        if spots.iter().any(|s| s.dist(p) < apart) || rejected.iter().any(|r| r.dist(p) < 0.5) {
+            continue;
+        }
+        // room for another robot to drive around it with a margin
+        let with = parked.clone().circle(p.x, p.y, robot_radius_m + 0.25);
+        let g = OccupancyGrid::from_map(&with, RES, robot_radius_m);
+        let d = distance_field(&g, &pre);
+        let in_the_way = (0..base.len()).any(|k| {
+            let q = cell(k);
+            base[k].is_finite()
+                && d[k] > base[k] + 1.0
+                // cells right next to a parked robot or a wall do not count
+                && q.dist(p) >= apart
+                && spots.iter().all(|s| s.dist(q) >= apart)
+                && map.is_free(q, robot_radius_m + 0.15)
+        });
+        if in_the_way {
+            rejected.push(p);
+        } else {
+            spots.push(p);
+            parked = with;
+        }
+    }
+    spots
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_spots_keep_the_way_clear() {
+        // charging room on the left, reached through a 1.2 m wide door
+        let map = Map2D::new(Vec2::new(0.0, 0.0), Vec2::new(12.0, 6.0))
+            .rect(5.0, 0.0, 5.3, 2.4)
+            .rect(5.0, 3.6, 5.3, 6.0);
+        let docks = [Pose2::new(0.5, 3.0, std::f64::consts::PI)];
+        let goal = Vec2::new(3.0, 5.0);
+        let spots = waiting_spots(&map, &docks, 0.35, 1.0, &[goal], 4);
+        assert_eq!(spots.len(), 4);
+        for (i, s) in spots.iter().enumerate() {
+            assert!(map.is_free(*s, 0.35));
+            assert!(s.dist(Vec2::new(5.15, 3.0)) > 0.8, "in the door: {s:?}");
+            assert!(s.dist(goal) > 1.0 && s.dist(docks[0].pos()) > 1.0);
+            assert!(spots[..i].iter().all(|o| o.dist(*s) > 0.8));
+        }
+    }
 
     #[test]
     fn picks_reachable_nearest_charger_and_ends_aligned() {

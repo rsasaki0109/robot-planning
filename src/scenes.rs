@@ -115,6 +115,7 @@ pub fn ops_floor() -> crate::mission::World {
             Pose2::new(0.45, 3.0, std::f64::consts::PI),
             Pose2::new(0.45, 7.0, std::f64::consts::PI),
         ],
+        waiting: Vec::new(),
     }
 }
 

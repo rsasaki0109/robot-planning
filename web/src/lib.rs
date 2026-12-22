@@ -1292,7 +1292,8 @@ pub extern "C" fn ops_clear() {
 ///
 /// `policy`: 0 everything on, 1 robots do not use each other's reports, 2 no
 /// recovery (a stuck robot asks for help at once), 3 return to charge at a fixed
-/// 20 % instead of from the energy needed to get home.
+/// 20 % instead of from the energy needed to get home, 4 no charger queue (a robot
+/// that finds every charger taken asks for help).
 ///
 /// Input buffer: `n_hidden, [kind a b c d visible].., n_chargers, [x y th]..,
 /// n_robots, [x y th soc n_goals [x y]..]..`. Returns 999 when it is too short.
@@ -1334,6 +1335,7 @@ fn ops_build(map: &Map2D, input: &[f64], policy: u32, capacity_wh: f64, sensor_m
             charge_w: capacity_wh * 60.0,
         },
         share_reports: policy != 1,
+        charger_queue: policy != 4,
         ..Default::default()
     };
     if policy == 2 {
@@ -1350,6 +1352,7 @@ fn ops_build(map: &Map2D, input: &[f64], policy: u32, capacity_wh: f64, sensor_m
         map: map.clone(),
         hidden,
         chargers,
+        waiting: Vec::new(),
     };
     let mut f = Fleet::new(world, cfg);
     for _ in 0..it.next()? as usize {
@@ -1422,8 +1425,9 @@ pub extern "C" fn ops_add_goal(robot: u32, x: f64, y: f64) {
 /// driven, distance home, remaining points, of these driven in reverse]`,
 /// 1 remaining paths `x y` one after another, 2 per goal `[robot, x, y, outcome]`
 /// (0 open, 1 reached, 2 skipped), 3 `[time, reports]`, 4 per hidden obstacle:
-/// known to someone (1) or not (0). Modes: 0 working, 1 returning, 2 charging,
-/// 3 recovering, 4 done, 5 stranded.
+/// known to someone (1) or not (0), 5 waiting places `x y` (until `ops_trail`
+/// reuses the buffer). Modes: 0 working, 1 returning, 2 charging, 3 recovering,
+/// 4 done, 5 stranded, 6 waiting for a charger, 7 clearing the dock.
 #[no_mangle]
 pub extern "C" fn ops_get(i: u32) -> u32 {
     with(|s| {
@@ -1438,8 +1442,10 @@ pub extern "C" fn ops_get(i: u32) -> u32 {
                 Mode::Recovering => 3.0,
                 Mode::Done => 4.0,
                 Mode::Stranded => 5.0,
+                Mode::Queued => 6.0,
+                Mode::Clearing => 7.0,
             };
-            let moving = matches!(r.mode, Mode::Working | Mode::Returning | Mode::Recovering);
+            let moving = !matches!(r.mode, Mode::Charging | Mode::Done | Mode::Stranded);
             let path = if moving { r.remaining_path() } else { Vec::new() };
             let rev = if r.is_reversing() && moving {
                 (r.reverse_until - r.wp + 1).min(path.len())
@@ -1472,6 +1478,9 @@ pub extern "C" fn ops_get(i: u32) -> u32 {
             }
         }
         bufs[3].extend_from_slice(&[f.t_s, f.board.reports.len() as f64]);
+        if f.cfg.charger_queue {
+            push_pts(&mut bufs[5], &f.world.waiting);
+        }
         for h in &f.world.hidden {
             let known = f.robots.iter().any(|r| r.known.obstacles.contains(&h.obstacle));
             bufs[4].push(known as u8 as f64);
@@ -1575,6 +1584,29 @@ mod tests {
         assert!(text.contains("\"kind\":\"returning_to_charger\""));
         write(&[3.0, 1.0]);
         assert_eq!(ops_add(0, 120.0, 1.5), 999);
+    }
+
+    #[test]
+    fn charger_queue_policy() {
+        ops_clear();
+        let mut v = ops_input();
+        // one charger, two robots that both have to charge
+        v.truncate(13);
+        v.extend([1.0, 0.45, 3.0, std::f64::consts::PI, 2.0]);
+        v.extend([2.0, 5.0, 0.0, 0.3, 1.0, 18.5, 10.5]);
+        v.extend([2.0, 7.0, 0.0, 0.3, 1.0, 18.5, 8.0]);
+        write(&v);
+        assert_eq!((ops_add(0, 120.0, 1.5), ops_add(4, 120.0, 1.5)), (0, 1));
+        ops_step(50);
+        ops_get(0);
+        assert_eq!(read(5).len(), 2 * 2);
+        assert!((0..2).any(|k| read(0)[13 * k + 3] == 6.0));
+        assert_eq!(ops_step(20_000), 0);
+        ops_get(0);
+        assert!((0..2).all(|k| read(0)[13 * k + 6] == 1.0));
+        ops_get(1);
+        assert!(read(5).is_empty());
+        assert!((0..2).any(|k| read(0)[13 * k + 3] == 5.0));
     }
 
     #[test]
