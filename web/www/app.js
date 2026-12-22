@@ -264,6 +264,14 @@ const ENVS = {
         { ...P(3, 5), soc: 0.5, goals: [P(13.5, 6), P(5, 1.2), P(9.5, 10.8)] },
         { ...P(3, 8), soc: 0.7, goals: [P(18, 8), P(13.5, 1.2), P(5, 8)] },
       ] }) },
+    corridor: { label: 'One-lane corridor', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 10 }, cap: 120, n: 3,
+      obs: [R(7, 0, 13, 4.4), R(7, 5.6, 13, 10)],
+      chargers: [P(0.45, 1.5, PI), P(0.45, 8.5, PI), P(19.55, 5, 0)],
+      robots: [
+        { ...P(4, 3), soc: 1, goals: [P(16, 3), P(4, 5), P(16, 7.5)] },
+        { ...P(16, 5), soc: 1, goals: [P(4, 7), P(17, 1.5), P(3, 3)] },
+        { ...P(4, 8), soc: 1, goals: [P(17, 8.5), P(5, 1.5), P(15, 5)] },
+      ] }) },
     office: { label: 'Office: closed doors', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120,
       // the office with a second door out of the top left room
       obs: [R(0, 6, 3.5, 6.3), R(4.7, 6, 8.5, 6.3), R(8.2, 6.3, 8.5, 8.8), R(8.2, 10.2, 8.5, 12), R(8.2, 0, 8.5, 4.2), R(11.5, 0, 11.8, 3), R(11.5, 4.2, 11.8, 8.5), R(11.8, 8.2, 16, 8.5), R(17.2, 8.2, 20, 8.5), R(1.2, 1.2, 3.2, 2.4), R(13.5, 1.5, 15.5, 3.5), U(R(3.5, 6.05, 4.7, 6.25), 1), U(R(11.55, 3, 11.75, 4.2), 2)],
@@ -884,7 +892,7 @@ const multiT = {
 // The same mission under several operating policies, one panel each. Obstacles
 // with `hid` are not on the robots' floor plan; editing them does not restart.
 const OPS_COL = ['#ea580c', '#db2777', '#4338ca']; // robots; not the policy colours
-const OPS_MODE = ['working', 'to charger', 'charging', 'recovering', 'done', 'stranded', 'in the queue', 'making room'];
+const OPS_MODE = ['working', 'to charger', 'charging', 'recovering', 'done', 'stranded', 'in the queue', 'making room', 'letting pass'];
 const obsRec = o => o.k === 'rect' ? [0, o.x0, o.y0, o.x1, o.y1] : [1, o.x, o.y, o.r, 0];
 const textOf = n => new TextDecoder().decode(new Uint8Array(W.memory.buffer, W.text_ptr(), n));
 const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
@@ -896,6 +904,7 @@ const opsT = {
     ['No recovery', 'A robot that stops making progress asks for help at once instead of waiting, backing up and replanning. On the way to the charger that leaves it stranded.', 'no recovery'],
     ['Charge at a fixed 20 %', 'Heads home when the battery shows 20 %, wherever it is. Fine near the charger, but far away 20 % may not be enough to get back.', 'fixed 20 %'],
     ['No charger queue', 'A robot that finds every charger taken does not wait its turn: it stops and asks for help. Robots that are done stay on the charger.', 'no queue'],
+    ['No backing up', 'Robots only try to drive around each other. Where there is no room for that they stand nose to nose until an operator comes.', 'no backing up'],
   ],
   defaults: [0, 3],
   paused: false, sims: [],
@@ -1054,7 +1063,7 @@ const opsT = {
     this.read();
   },
   onSelect() { fit(); this.restart(); },
-  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One shared charger</b> without the queue.`,
+  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One shared charger</b> without the queue, <b>One-lane corridor</b> without backing up.`,
   legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger; dashed circle: place to wait for it']],
 };
 

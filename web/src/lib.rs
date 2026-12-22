@@ -1293,7 +1293,8 @@ pub extern "C" fn ops_clear() {
 /// `policy`: 0 everything on, 1 robots do not use each other's reports, 2 no
 /// recovery (a stuck robot asks for help at once), 3 return to charge at a fixed
 /// 20 % instead of from the energy needed to get home, 4 no charger queue (a robot
-/// that finds every charger taken asks for help).
+/// that finds every charger taken asks for help), 5 robots do not back out of each
+/// other's way.
 ///
 /// Input buffer: `n_hidden, [kind a b c d visible].., n_chargers, [x y th]..,
 /// n_robots, [x y th soc n_goals [x y]..]..`. Returns 999 when it is too short.
@@ -1336,6 +1337,7 @@ fn ops_build(map: &Map2D, input: &[f64], policy: u32, capacity_wh: f64, sensor_m
         },
         share_reports: policy != 1,
         charger_queue: policy != 4,
+        pull_over: policy != 5,
         ..Default::default()
     };
     if policy == 2 {
@@ -1427,7 +1429,8 @@ pub extern "C" fn ops_add_goal(robot: u32, x: f64, y: f64) {
 /// (0 open, 1 reached, 2 skipped), 3 `[time, reports]`, 4 per hidden obstacle:
 /// known to someone (1) or not (0), 5 waiting places `x y` (until `ops_trail`
 /// reuses the buffer). Modes: 0 working, 1 returning, 2 charging, 3 recovering,
-/// 4 done, 5 stranded, 6 waiting for a charger, 7 clearing the dock.
+/// 4 done, 5 stranded, 6 waiting for a charger, 7 clearing the dock,
+/// 8 out of the way for another robot.
 #[no_mangle]
 pub extern "C" fn ops_get(i: u32) -> u32 {
     with(|s| {
@@ -1444,6 +1447,7 @@ pub extern "C" fn ops_get(i: u32) -> u32 {
                 Mode::Stranded => 5.0,
                 Mode::Queued => 6.0,
                 Mode::Clearing => 7.0,
+                Mode::Yielding => 8.0,
             };
             let moving = !matches!(r.mode, Mode::Charging | Mode::Done | Mode::Stranded);
             let path = if moving { r.remaining_path() } else { Vec::new() };
@@ -1558,7 +1562,7 @@ mod tests {
     fn unattended_fleets() {
         ops_clear();
         write(&ops_input());
-        for policy in 0..4 {
+        for policy in 0..6 {
             assert_eq!(ops_add(policy, 120.0, 1.5), policy);
         }
         ops_step(20);

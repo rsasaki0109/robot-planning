@@ -121,6 +121,11 @@ pub enum EventKind {
         /// the robot given way to
         to: usize,
     },
+    /// backing out of the way so that another robot can pass
+    PullingOver {
+        /// the robot that may go first
+        to: usize,
+    },
     /// replanned around something another robot reported
     Rerouted {
         /// robot that posted the report
@@ -161,6 +166,7 @@ impl EventKind {
             EventKind::Stuck { .. } => "stuck",
             EventKind::Recovery { .. } => "recovery",
             EventKind::GivingWay { .. } => "giving_way",
+            EventKind::PullingOver { .. } => "pulling_over",
             EventKind::Rerouted { .. } => "rerouted",
             EventKind::NeedsAssistance { .. } => "needs_assistance",
             EventKind::MissionComplete { .. } => "mission_complete",
@@ -230,6 +236,7 @@ impl Event {
             EventKind::Stuck { at: p, for_s } => format!("no progress for {for_s:.0} s at {}", at(p)),
             EventKind::Recovery { action, attempt } => format!("recovery #{attempt}: {}", action.label()),
             EventKind::GivingWay { to } => format!("giving way to robot {to}"),
+            EventKind::PullingOver { to } => format!("pulling over to let robot {to} pass"),
             EventKind::Rerouted { reported_by } => format!("rerouted, area reported by robot {reported_by}"),
             EventKind::NeedsAssistance { at: p, reason } => format!("needs assistance at {}: {reason}", at(p)),
             EventKind::MissionComplete { reached, skipped } => {
