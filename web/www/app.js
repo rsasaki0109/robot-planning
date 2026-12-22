@@ -256,7 +256,7 @@ const ENVS = {
         { ...P(2.5, 4.5), soc: 0.9, goals: [P(13, 6), P(17.7, 1.5), P(8, 1.5)] },
         { ...P(2.5, 7), soc: 0.8, goals: [P(8, 10.8), P(13, 1.2)] },
       ] }) },
-    shared: { label: 'One charger for three robots', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120, n: 3,
+    shared: { label: 'One shared charger', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120, n: 3,
       obs: [R(7, 2.4, 8, 9.6), R(11, 2.4, 12, 9.6), R(15, 2.4, 16, 9.6), R(0, 10.2, 3, 12)],
       chargers: [P(0.45, 5, PI)],
       robots: [
@@ -1054,7 +1054,7 @@ const opsT = {
     this.read();
   },
   onSelect() { fit(); this.restart(); },
-  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One charger</b> without the queue.`,
+  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One shared charger</b> without the queue.`,
   legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger; dashed circle: place to wait for it']],
 };
 
