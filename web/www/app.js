@@ -256,6 +256,14 @@ const ENVS = {
         { ...P(2.5, 4.5), soc: 0.9, goals: [P(13, 6), P(17.7, 1.5), P(8, 1.5)] },
         { ...P(2.5, 7), soc: 0.8, goals: [P(8, 10.8), P(13, 1.2)] },
       ] }) },
+    shared: { label: 'One charger for three robots', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120, n: 3,
+      obs: [R(7, 2.4, 8, 9.6), R(11, 2.4, 12, 9.6), R(15, 2.4, 16, 9.6), R(0, 10.2, 3, 12)],
+      chargers: [P(0.45, 5, PI)],
+      robots: [
+        { ...P(3, 2), soc: 0.6, goals: [P(18, 2), P(9.5, 6), P(18, 10.8), P(5, 10.8)] },
+        { ...P(3, 5), soc: 0.5, goals: [P(13.5, 6), P(5, 1.2), P(9.5, 10.8)] },
+        { ...P(3, 8), soc: 0.7, goals: [P(18, 8), P(13.5, 1.2), P(5, 8)] },
+      ] }) },
     office: { label: 'Office: closed doors', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120,
       // the office with a second door out of the top left room
       obs: [R(0, 6, 3.5, 6.3), R(4.7, 6, 8.5, 6.3), R(8.2, 6.3, 8.5, 8.8), R(8.2, 10.2, 8.5, 12), R(8.2, 0, 8.5, 4.2), R(11.5, 0, 11.8, 3), R(11.5, 4.2, 11.8, 8.5), R(11.8, 8.2, 16, 8.5), R(17.2, 8.2, 20, 8.5), R(1.2, 1.2, 3.2, 2.4), R(13.5, 1.5, 15.5, 3.5), U(R(3.5, 6.05, 4.7, 6.25), 1), U(R(11.55, 3, 11.75, 4.2), 2)],
@@ -876,7 +884,7 @@ const multiT = {
 // The same mission under several operating policies, one panel each. Obstacles
 // with `hid` are not on the robots' floor plan; editing them does not restart.
 const OPS_COL = ['#ea580c', '#db2777', '#4338ca']; // robots; not the policy colours
-const OPS_MODE = ['working', 'to charger', 'charging', 'waiting', 'done', 'stranded'];
+const OPS_MODE = ['working', 'to charger', 'charging', 'recovering', 'done', 'stranded', 'in the queue', 'making room'];
 const obsRec = o => o.k === 'rect' ? [0, o.x0, o.y0, o.x1, o.y1] : [1, o.x, o.y, o.r, 0];
 const textOf = n => new TextDecoder().decode(new Uint8Array(W.memory.buffer, W.text_ptr(), n));
 const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
@@ -887,13 +895,17 @@ const opsT = {
     ['No shared reports', 'Robots keep what they find to themselves, so each one has to run into the same blocked aisle or glass wall.', 'no sharing'],
     ['No recovery', 'A robot that stops making progress asks for help at once instead of waiting, backing up and replanning. On the way to the charger that leaves it stranded.', 'no recovery'],
     ['Charge at a fixed 20 %', 'Heads home when the battery shows 20 %, wherever it is. Fine near the charger, but far away 20 % may not be enough to get back.', 'fixed 20 %'],
+    ['No charger queue', 'A robot that finds every charger taken does not wait its turn: it stops and asks for help. Robots that are done stay on the charger.', 'no queue'],
   ],
   defaults: [0, 3],
   paused: false, sims: [],
   panels() { return sel().length; },
   enter() {
     const c = $('opsCap');
-    if (sc.cap !== this.envCap) { this.envCap = sc.cap; c.value = sc.cap; c.dispatchEvent(new Event('input')); }
+    if (sc !== this.envSc) {
+      this.envSc = sc; c.value = sc.cap; c.dispatchEvent(new Event('input'));
+      const n = $('opsN'); n.value = sc.n || 2; n.dispatchEvent(new Event('input'));
+    }
     fit(); this.restart();
   },
   hidden: () => sc.obs.filter(o => o.hid && !(drag && drag.obs === o)),
@@ -917,7 +929,7 @@ const opsT = {
     this.sims.forEach((s, i) => {
       s.done = W.ops_get(i);
       const b = buf(0), paths = buf(1), goals = buf(2), st = buf(3);
-      s.known = buf(4); s.t = st[0]; s.robots = [];
+      s.known = buf(4); s.waiting = buf(5); s.t = st[0]; s.robots = [];
       for (let k = 0, o = 0; k * 13 < b.length; k++) {
         const [x, y, th, mode, soc, charger, reached, skipped, n, driven, home, len, rev] = b.subarray(13 * k, 13 * k + 13);
         s.robots.push({ x, y, th, mode, soc, charger, reached, skipped, n, driven, home, rev, path: paths.subarray(o, o + 2 * len), goals: [] });
@@ -958,6 +970,10 @@ const opsT = {
     for (const c of sc.chargers) {
       ctx.save(); ctx.translate(X(c.x + 0.35 * Math.cos(c.th)), Y(c.y + 0.35 * Math.sin(c.th))); ctx.rotate(-c.th);
       ctx.fillStyle = '#16a34a'; ctx.fillRect(-0.1 * view.s, -0.45 * view.s, 0.2 * view.s, 0.9 * view.s); ctx.restore();
+    }
+    if (sc.chargers.length < s.robots.length) for (let k = 0; k < s.waiting.length; k += 2) {
+      ctx.beginPath(); ctx.arc(X(s.waiting[k]), Y(s.waiting[k + 1]), 0.4 * view.s, 0, 2 * PI);
+      ctx.strokeStyle = '#16a34a'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([]);
     }
     s.robots.forEach((r, k) => {
       const c = OPS_COL[k];
@@ -1004,7 +1020,7 @@ const opsT = {
     });
     const f = ss.find(s => s.m === focus()) || ss[0];
     out.extra = '<table class="res" style="margin-top:8px"><tr><th></th><th>robot</th><th>state</th><th>battery</th><th>to charger</th></tr>' + f.robots.map((r, k) =>
-      `<tr><td><span class="dot" style="background:${OPS_COL[k]}"></span></td><td>${k}</td><td>${r.mode === 5 ? '<span class="bad">stranded</span>' : OPS_MODE[r.mode]}</td><td>${(r.soc * 100).toFixed(0)} %</td><td>${r.mode === 2 || r.mode === 4 ? 'docked' : isFinite(r.home) ? r.home.toFixed(1) + ' m' : '<span class="bad">no way</span>'}</td></tr>`).join('') + '</table>';
+      `<tr><td><span class="dot" style="background:${OPS_COL[k]}"></span></td><td>${k}</td><td>${r.mode === 5 ? '<span class="bad">stranded</span>' : OPS_MODE[r.mode]}</td><td>${(r.soc * 100).toFixed(0)} %</td><td>${r.mode === 2 || (r.mode === 4 && r.charger >= 0) ? 'docked' : isFinite(r.home) ? r.home.toFixed(1) + ' m' : '<span class="bad">no way</span>'}</td></tr>`).join('') + '</table>';
     out.note = 'Lost = stranded robots. Calls = times an operator was called. Below: robots of the focused policy.';
     table(['policy', 'jobs', 'lost', 'calls', 'time'], out);
     const key = `${f.m}:${f.events.length}`;
@@ -1038,8 +1054,8 @@ const opsT = {
     this.read();
   },
   onSelect() { fit(); this.restart(); },
-  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy.`,
-  legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger']],
+  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One charger</b> without the queue.`,
+  legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger; dashed circle: place to wait for it']],
 };
 
 // ------------------------------------------------------------------ CLEAN task (coverage, patrol)

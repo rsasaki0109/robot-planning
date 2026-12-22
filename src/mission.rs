@@ -9,6 +9,10 @@
 //!   it so; it docks, charges to [`ReturnPolicy::resume_soc`] and resumes at the
 //!   goal it left. Chargers are claimed on the shared [`Blackboard`] so two
 //!   robots do not head for the same dock; after the last goal it goes home;
+//! * **waits its turn** when every charger is taken: it queues (lowest battery
+//!   first, idle robots last) at a place where it blocks nobody, leaves work a
+//!   little earlier when a wait is expected, and a robot that is charged and has
+//!   nothing left to do clears the dock for the next one;
 //! * **maps obstacles that are not on the floor plan** when its range sensor
 //!   sees them, replans, and when the new plan turns back (a blocked aisle, a
 //!   dead end) reverses along its trail until it has room to turn;
@@ -42,9 +46,9 @@
 //! ```
 
 use crate::battery::{Battery, BatteryModel, EnergyCheck, ReturnPolicy};
-use crate::docking::{plan_dock, pre_dock_pose};
-use crate::events::{AreaReport, Blackboard, Event, EventKind, Notifier, ReportReason};
-use crate::geometry::{path_length, Map2D, Obstacle, Pose2, Vec2};
+use crate::docking::{plan_dock, pre_dock_pose, waiting_spots};
+use crate::events::{AreaReport, Blackboard, Event, EventKind, Notifier, QueueEntry, ReportReason};
+use crate::geometry::{path_length, point_segment_distance, Map2D, Obstacle, Pose2, Vec2};
 use crate::grid::{astar, distance_field, field_at, nearest_free, prune_line_of_sight, OccupancyGrid};
 use crate::recovery::{backout_path, is_reversal, ProgressMonitor, RecoveryAction, RecoveryLadder};
 
@@ -66,6 +70,9 @@ pub struct World {
     pub hidden: Vec<HiddenObstacle>,
     /// docked poses at the chargers (the robot faces the charger)
     pub chargers: Vec<Pose2>,
+    /// where robots wait for a free charger; leave empty to let [`Fleet`] pick
+    /// places that block nobody ([`waiting_spots`])
+    pub waiting: Vec<Vec2>,
 }
 
 impl World {
@@ -108,6 +115,9 @@ pub struct MissionConfig {
     pub ladder: RecoveryLadder,
     /// replan around obstacles the other robots reported on the blackboard
     pub share_reports: bool,
+    /// wait for a taken charger and clear the dock when idle; off, a robot
+    /// that finds no free charger asks for help
+    pub charger_queue: bool,
 }
 
 impl Default for MissionConfig {
@@ -127,6 +137,7 @@ impl Default for MissionConfig {
             max_backout_m: 8.0,
             ladder: RecoveryLadder::default(),
             share_reports: true,
+            charger_queue: true,
         }
     }
 }
@@ -142,7 +153,11 @@ pub enum Mode {
     Charging,
     /// running a timed recovery behaviour
     Recovering,
-    /// mission over, parked at a charger
+    /// waiting for a free charger, or driving to the place to wait
+    Queued,
+    /// mission over, driving away from a charger another robot needs
+    Clearing,
+    /// mission over, parked (at a charger unless another robot needed it)
     Done,
     /// cannot continue without an operator
     Stranded,
@@ -156,6 +171,8 @@ impl Mode {
             Mode::Returning => "RETURNING",
             Mode::Charging => "CHARGING",
             Mode::Recovering => "RECOVERING",
+            Mode::Queued => "QUEUED",
+            Mode::Clearing => "CLEARING",
             Mode::Done => "DONE",
             Mode::Stranded => "STRANDED",
         }
@@ -203,6 +220,12 @@ pub struct Robot {
     resume_mode: Mode,
     started: bool,
     finished_goals: bool,
+    /// charger it is backing out of; stays claimed until the lane is clear
+    leaving: Option<usize>,
+    /// got a new goal while parked: plan to it at the next step
+    dispatch: bool,
+    /// already asked for help with a critical battery while waiting
+    called_critical: bool,
     blocked_by: Option<usize>,
     standoff: usize,
 }
@@ -215,6 +238,9 @@ struct Other {
     /// not going to move by itself (charging, done, stranded, waiting)
     parked: bool,
 }
+
+/// Progress windows without getting past another robot before an operator is called.
+const STANDOFF_HELP: usize = 10;
 
 type Out = Vec<Event>;
 
@@ -278,6 +304,9 @@ impl Robot {
             resume_mode: Mode::Working,
             started: false,
             finished_goals: false,
+            leaving: None,
+            dispatch: false,
+            called_critical: false,
             blocked_by: None,
             standoff: 0,
         };
@@ -309,7 +338,7 @@ impl Robot {
     }
     /// Mission over (done or stranded).
     pub fn is_finished(&self) -> bool {
-        matches!(self.mode, Mode::Done | Mode::Stranded)
+        matches!(self.mode, Mode::Done | Mode::Stranded) && !self.dispatch
     }
 
     fn dist_home(&self, p: Vec2, cfg: &MissionConfig) -> f64 {
@@ -411,6 +440,7 @@ impl Robot {
         dead_end_check: bool,
     ) {
         self.mode = Mode::Working;
+        board.leave_queue(self.id);
         loop {
             if self.next_goal >= self.goals.len() {
                 if !self.finished_goals {
@@ -444,8 +474,16 @@ impl Robot {
             // look one leg ahead: can it do this leg and still get home?
             let leg = path_length(&p);
             let home_after = self.dist_home(g, cfg);
-            if !cfg.policy.can_afford(&self.battery, leg, home_after) {
-                if self.battery.soc() >= cfg.policy.resume_soc - 1e-6 {
+            // energy for waiting at a taken charger counts too, except that a
+            // charged robot always goes when it could make it without the wait
+            let charged = self.battery.soc() >= cfg.policy.resume_soc - 1e-6;
+            let budget = if charged {
+                self.battery
+            } else {
+                self.battery_after_wait(t, cfg, board)
+            };
+            if !cfg.policy.can_afford(&budget, leg, home_after) {
+                if charged {
                     self.emit(
                         out,
                         t,
@@ -507,8 +545,13 @@ impl Robot {
         prefix: Vec<Vec2>,
         quiet: bool,
     ) {
+        // a charger it is just leaving is not its own any more
+        let held = match self.leaving {
+            Some(_) => None,
+            None => board.charger_claims.iter().position(|c| *c == Some(self.id)),
+        };
         board.release_chargers(self.id);
-        let free = board.free_chargers(self.id);
+        self.leaving = None;
         let from = prefix.last().copied().unwrap_or(self.pose.pos());
         let start = if self
             .grid
@@ -519,6 +562,41 @@ impl Robot {
         } else {
             nearest_free(&self.grid, from, 1.0).unwrap_or(from)
         };
+        let usable = self.reachable_chargers(start, world, cfg);
+        let priority = self.charge_priority(cfg);
+        let free: Vec<usize> = board
+            .free_chargers(self.id)
+            .into_iter()
+            .filter(|i| usable.contains(i))
+            // a replan on the way does not lose the turn
+            .filter(|&i| held == Some(i) || board.ahead(i, self.id, priority) == 0)
+            .collect();
+        if cfg.charger_queue && free.is_empty() && !usable.is_empty() {
+            let ahead = usable.iter().map(|&i| board.ahead(i, self.id, priority)).min();
+            let known = board.queue.iter().any(|q| q.robot == self.id);
+            board.enqueue(QueueEntry {
+                robot: self.id,
+                priority,
+                usable,
+            });
+            if !known {
+                self.emit(
+                    out,
+                    t,
+                    EventKind::WaitingForCharger {
+                        ahead: ahead.unwrap_or(0),
+                    },
+                );
+            }
+            self.charger = None;
+            self.mode = Mode::Queued;
+            if !self.drive_to_spot(world, cfg, board, prefix.clone()) {
+                // nowhere better to go: wait here
+                self.set_path(prefix, Vec::new());
+            }
+            return;
+        }
+        board.leave_queue(self.id);
         let docks: Vec<Pose2> = free.iter().map(|&i| world.chargers[i]).collect();
         let plan = plan_dock(&self.known, start, &docks, cfg.robot_radius_m, cfg.dock_standoff_m);
         let Some(plan) = plan else {
@@ -530,8 +608,7 @@ impl Robot {
                     reason: "no reachable free charger",
                 },
             );
-            self.mode = Mode::Stranded;
-            self.path.clear();
+            self.strand(board);
             return;
         };
         let ci = free[plan.charger];
@@ -556,20 +633,135 @@ impl Robot {
         self.set_path(prefix, main);
     }
 
+    /// Stops for good and frees everything others may be waiting for.
+    fn strand(&mut self, board: &mut Blackboard) {
+        self.mode = Mode::Stranded;
+        self.path.clear();
+        self.wp = 0;
+        self.reverse_until = 0;
+        self.charger = None;
+        self.leaving = None;
+        board.release_chargers(self.id);
+        board.leave_queue(self.id);
+    }
+
+    /// Chargers whose pre-dock pose can be reached from `from` on the known map.
+    fn reachable_chargers(&self, from: Vec2, world: &World, cfg: &MissionConfig) -> Vec<usize> {
+        let d = distance_field(&self.grid, &[from]);
+        (0..world.chargers.len())
+            .filter(|&i| {
+                let p = pre_dock_pose(world.chargers[i], cfg.dock_standoff_m).pos();
+                field_at(&self.grid, &d, p).is_finite()
+            })
+            .collect()
+    }
+
+    /// Place in the charger queue, lower first: the emptiest battery, but robots
+    /// with nothing left to do go last unless they are about to run out.
+    fn charge_priority(&self, cfg: &MissionConfig) -> f64 {
+        let soc = self.battery.soc();
+        let idle = self.finished_goals && soc > 2.0 * cfg.policy.reserve_soc;
+        soc + f64::from(idle)
+    }
+
+    /// The battery less what waiting for a charger is expected to cost.
+    fn battery_after_wait(&self, t: f64, cfg: &MissionConfig, board: &Blackboard) -> Battery {
+        let mut b = self.battery;
+        if cfg.charger_queue {
+            let full = Battery::new(cfg.battery, cfg.policy.reserve_soc).time_to_soc_s(cfg.policy.resume_soc);
+            let wait = board.expected_wait_s(self.id, t, full);
+            let cost = cfg.battery.idle_w * wait / 3600.0 * cfg.policy.safety_factor;
+            b.charge_wh = (b.charge_wh - cost).max(0.0);
+        }
+        b
+    }
+
+    /// Heads for the nearest free waiting place, keeping one it already has.
+    fn drive_to_spot(&mut self, world: &World, cfg: &MissionConfig, board: &mut Blackboard, prefix: Vec<Vec2>) -> bool {
+        let from = prefix.last().copied().unwrap_or(self.pose.pos());
+        let mine = board.spots.iter().find(|s| s.0 == self.id).map(|s| s.1);
+        let apart = 2.0 * cfg.robot_radius_m + 0.2;
+        let mut spots: Vec<Vec2> = world
+            .waiting
+            .iter()
+            .copied()
+            .filter(|p| board.spots.iter().all(|s| s.0 == self.id || s.1.dist(*p) >= apart))
+            .collect();
+        spots.sort_by(|a, b| a.dist(from).total_cmp(&b.dist(from)));
+        for p in mine.into_iter().chain(spots) {
+            if let Some(path) = self.plan(from, p, cfg) {
+                board.spots.retain(|s| s.0 != self.id);
+                board.spots.push((self.id, p));
+                self.set_path(prefix, path);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What is left of the reverse manoeuvre in progress, from the robot on.
+    fn reverse_rest(&self) -> Vec<Vec2> {
+        let mut prefix = Vec::new();
+        if self.is_reversing() {
+            prefix.push(self.pose.pos());
+            prefix.extend_from_slice(&self.path[self.wp..self.reverse_until]);
+        }
+        prefix
+    }
+
+    /// Reverse path from the dock to the pre-dock pose.
+    fn undock_path(&self, cfg: &MissionConfig) -> Vec<Vec2> {
+        vec![self.pose.pos(), pre_dock_pose(self.pose, cfg.dock_standoff_m).pos()]
+    }
+
+    /// Keeps the shared charger state up to date: when the charger this robot
+    /// holds will be free, its place in the queue, and the claim on a charger it
+    /// has just left.
+    fn update_board(&mut self, t: f64, world: &World, cfg: &MissionConfig, board: &mut Blackboard) {
+        if let Some(c) = self.leaving {
+            // off the lane between the dock and its pre-dock pose, or parked for good
+            let dock = world.chargers[c];
+            let pre = pre_dock_pose(dock, cfg.dock_standoff_m).pos();
+            let off = point_segment_distance(self.pose.pos(), dock.pos(), pre);
+            if off > 2.0 * cfg.robot_radius_m + 0.2 || self.mode == Mode::Done {
+                board.release_chargers(self.id);
+                self.leaving = None;
+            }
+        }
+        if let Some(c) = board.charger_claims.iter().position(|c| *c == Some(self.id)) {
+            let drive = self.remaining_m() / cfg.speed_mps;
+            board.charger_free_at[c] = if self.leaving.is_some() {
+                t
+            } else {
+                t + drive + self.battery.time_to_soc_s(cfg.policy.resume_soc)
+            };
+        }
+        let priority = self.charge_priority(cfg);
+        if let Some(q) = board.queue.iter_mut().find(|q| q.robot == self.id) {
+            q.priority = priority;
+        }
+    }
+
     fn replan(&mut self, t: f64, world: &World, cfg: &MissionConfig, board: &mut Blackboard, out: &mut Out) {
         if self.is_reversing() {
             // finish the reverse manoeuvre in progress (undocking, backing out) first
-            let mut prefix = vec![self.pose.pos()];
-            prefix.extend_from_slice(&self.path[self.wp..self.reverse_until]);
+            let prefix = self.reverse_rest();
             match self.mode {
                 Mode::Working => self.head_to_goal(t, world, cfg, board, out, prefix, false),
-                Mode::Returning => self.start_return(t, world, cfg, board, out, prefix, true),
+                Mode::Returning | Mode::Queued => self.start_return(t, world, cfg, board, out, prefix, true),
+                Mode::Clearing => {
+                    self.drive_to_spot(world, cfg, board, prefix);
+                }
                 _ => {}
             }
             return;
         }
         match self.mode {
             Mode::Working => self.head_to_goal(t, world, cfg, board, out, Vec::new(), true),
+            Mode::Queued => self.start_return(t, world, cfg, board, out, Vec::new(), true),
+            Mode::Clearing => {
+                self.drive_to_spot(world, cfg, board, Vec::new());
+            }
             Mode::Returning => {
                 // dead ends matter on the way home too
                 self.start_return(t, world, cfg, board, out, Vec::new(), true);
@@ -594,16 +786,26 @@ impl Robot {
 
     /// Replaces the stretch of path near the robot at `other` by a detour
     /// around it (planned on a copy of the known map; nothing is posted).
-    fn detour_around(&mut self, other: Vec2, cfg: &MissionConfig) -> bool {
+    /// `parked`: robots that will not move out of the way either.
+    fn detour_around(&mut self, other: Vec2, parked: &[Vec2], cfg: &MissionConfig) -> bool {
         let rem = crate::trajectory::densify(&self.remaining_path(), 0.2);
         let clear = 2.0 * cfg.robot_radius_m + 0.5;
         let Some(near) = (0..rem.len()).min_by(|a, b| rem[*a].dist(other).total_cmp(&rem[*b].dist(other))) else {
             return false;
         };
-        let Some(k) = (near..rem.len()).find(|&k| rem[k].dist(other) > clear) else {
+        let clear_of_all = |k: &usize| parked.iter().all(|o| rem[*k].dist(*o) > clear);
+        let last = rem.len() - 1;
+        let k = (near..rem.len())
+            .find(|k| rem[*k].dist(other) > clear && clear_of_all(k))
+            // the end of the path may be closer, as long as we can stand there
+            .or_else(|| (rem[last].dist(other) > 2.0 * cfg.robot_radius_m + 0.2).then_some(last));
+        let Some(k) = k else {
             return false; // it is parked on our goal: wait
         };
         let mut tmp = self.known.clone();
+        for o in parked.iter().filter(|o| o.dist(other) > 1e-9) {
+            tmp = tmp.circle(o.x, o.y, cfg.robot_radius_m + 0.25);
+        }
         // inflated by our radius this keeps more than the stop distance (2r + 0.1)
         tmp = tmp.circle(other.x, other.y, cfg.robot_radius_m + 0.25);
         let grid = OccupancyGrid::from_map(&tmp, cfg.grid_res_m, cfg.robot_radius_m);
@@ -707,10 +909,51 @@ impl Robot {
             );
             self.head_to_goal(t, world, cfg, board, out, Vec::new(), false);
         }
+        if self.dispatch {
+            self.dispatch = false;
+            let prefix = self.reverse_rest();
+            self.head_to_goal(t, world, cfg, board, out, prefix, false);
+        }
+        self.update_board(t, world, cfg, board);
         match self.mode {
             Mode::Done => {
-                if self.charger.is_some() {
-                    self.battery.charge(dt);
+                let Some(c) = self.charger else {
+                    // parked away from the chargers: top up before it gets critical
+                    self.battery.consume(0.0, dt);
+                    if cfg.policy.check(&self.battery, self.distance_home_m(cfg)) != EnergyCheck::Ok {
+                        self.start_return(t, world, cfg, board, out, Vec::new(), false);
+                    }
+                    return;
+                };
+                self.battery.charge(dt);
+                let charged = self.battery.soc() >= cfg.policy.resume_soc - 1e-9;
+                let waiting = board.queue.iter().filter(|q| q.usable.contains(&c)).count();
+                let free = board.charger_claims.iter().filter(|c| c.is_none()).count();
+                // idle robots also make way half charged for one that needs it more
+                let soc = self.battery.soc();
+                let urgent = soc > 2.0 * cfg.policy.reserve_soc
+                    && board
+                        .queue
+                        .iter()
+                        .any(|q| q.usable.contains(&c) && q.priority + 0.2 <= soc);
+                if cfg.charger_queue && (charged || urgent) && waiting > free {
+                    let undock = self.undock_path(cfg);
+                    if self.drive_to_spot(world, cfg, board, undock) {
+                        self.emit(out, t, EventKind::ChargerYielded { charger: c });
+                        self.charger = None;
+                        self.leaving = Some(c);
+                        self.mode = if charged {
+                            Mode::Clearing
+                        } else {
+                            // back in the queue for the rest
+                            board.enqueue(QueueEntry {
+                                robot: self.id,
+                                priority: self.charge_priority(cfg),
+                                usable: self.reachable_chargers(self.pose.pos(), world, cfg),
+                            });
+                            Mode::Queued
+                        };
+                    }
                 }
                 return;
             }
@@ -725,11 +968,10 @@ impl Robot {
                             soc: self.battery.soc(),
                         },
                     );
-                    board.release_chargers(self.id);
-                    self.charger = None;
+                    self.leaving = self.charger.take();
                     self.emit(out, t, EventKind::Resumed { goal: self.next_goal });
                     // undock: reverse straight out to the pre-dock pose first
-                    let undock = vec![self.pose.pos(), pre_dock_pose(self.pose, cfg.dock_standoff_m).pos()];
+                    let undock = self.undock_path(cfg);
                     self.head_to_goal(t, world, cfg, board, out, undock, false);
                 }
                 return;
@@ -741,6 +983,29 @@ impl Robot {
                 }
                 self.mode = self.resume_mode;
                 self.monitor.reset();
+            }
+            Mode::Queued => {
+                // its turn?
+                let entry = board.queue.iter().find(|q| q.robot == self.id);
+                let turn = entry.is_none_or(|q| {
+                    q.usable
+                        .iter()
+                        .any(|&i| board.charger_claims[i].is_none() && board.ahead(i, q.robot, q.priority) == 0)
+                });
+                if turn {
+                    let prefix = self.reverse_rest();
+                    self.start_return(t, world, cfg, board, out, prefix, false);
+                } else if self.battery.soc() <= cfg.policy.critical_soc && !self.called_critical {
+                    self.called_critical = true;
+                    self.emit(
+                        out,
+                        t,
+                        EventKind::NeedsAssistance {
+                            at: self.pose.pos(),
+                            reason: "battery critical while waiting for a charger",
+                        },
+                    );
+                }
             }
             _ => {}
         }
@@ -792,11 +1057,15 @@ impl Robot {
         } else if let Some(by) = rerouted_by {
             self.emit(out, t, EventKind::Rerouted { reported_by: by });
             self.replan(t, world, cfg, board, out);
+        } else if changed && self.mode == Mode::Queued {
+            // other chargers may be reachable now
+            self.replan(t, world, cfg, board, out);
         }
 
         // 3. energy
         if self.mode == Mode::Working {
-            match cfg.policy.check(&self.battery, self.distance_home_m(cfg)) {
+            let budget = self.battery_after_wait(t, cfg, board);
+            match cfg.policy.check(&budget, self.distance_home_m(cfg)) {
                 EnergyCheck::Ok => {}
                 c => {
                     self.emit(
@@ -806,7 +1075,7 @@ impl Robot {
                             soc: self.battery.soc(),
                         },
                     );
-                    if c == EnergyCheck::Critical {
+                    if c == EnergyCheck::Critical && self.battery.soc() <= cfg.policy.critical_soc {
                         self.emit(
                             out,
                             t,
@@ -837,7 +1106,7 @@ impl Robot {
                     reason: "battery empty",
                 },
             );
-            self.mode = Mode::Stranded;
+            self.strand(board);
             return;
         }
 
@@ -851,13 +1120,27 @@ impl Robot {
         if let Some(j) = self.blocked_by {
             // another robot in the way: the one with the higher id gives way by
             // detouring around it while the other waits; around a parked robot,
-            // or after a long standoff, either one detours. Neither escalates.
+            // or after a long standoff, either one detours. If that goes on, the
+            // operator hears about it once.
             if self.monitor.update(t, self.remaining_m()) {
                 self.monitor.reset();
                 self.standoff += 1;
+                if self.standoff == STANDOFF_HELP {
+                    self.emit(
+                        out,
+                        t,
+                        EventKind::NeedsAssistance {
+                            at: self.pose.pos(),
+                            reason: "blocked by another robot",
+                        },
+                    );
+                }
                 if let Some(o) = others.iter().find(|o| o.id == j) {
-                    if (self.id > j || o.parked || self.standoff >= 3) && self.detour_around(o.pos, cfg) {
-                        self.emit(out, t, EventKind::GivingWay { to: j });
+                    if self.id > j || o.parked || self.standoff >= 3 {
+                        let parked: Vec<Vec2> = others.iter().filter(|o| o.parked).map(|o| o.pos).collect();
+                        if self.detour_around(o.pos, &parked, cfg) || self.detour_around(o.pos, &[], cfg) {
+                            self.emit(out, t, EventKind::GivingWay { to: j });
+                        }
                     }
                 }
             }
@@ -896,6 +1179,7 @@ impl Robot {
                 self.wp = 0;
                 self.ladder.reset();
                 self.emit(out, t, EventKind::Docked { charger: ci });
+                self.called_critical = false;
                 // after the last goal it stays parked (and keeps charging)
                 self.mode = if self.finished_goals {
                     Mode::Done
@@ -903,6 +1187,9 @@ impl Robot {
                     Mode::Charging
                 };
             }
+            // at the waiting place: the turn is checked at every step
+            Mode::Queued => self.monitor.reset(),
+            Mode::Clearing => self.mode = Mode::Done,
             _ => {}
         }
     }
@@ -960,7 +1247,10 @@ impl Robot {
                 let back = backout_path(&self.known, &self.trail, f64::INFINITY, m);
                 let back = if back.len() > 1 { back } else { Vec::new() };
                 match self.mode {
-                    Mode::Returning => self.start_return(t, world, cfg, board, out, back, true),
+                    Mode::Returning | Mode::Queued => self.start_return(t, world, cfg, board, out, back, true),
+                    Mode::Clearing => {
+                        self.drive_to_spot(world, cfg, board, back);
+                    }
                     _ => self.head_to_goal(t, world, cfg, board, out, back, false),
                 }
             }
@@ -977,7 +1267,7 @@ impl Robot {
                     self.skip_goal(t, out);
                     self.head_to_goal(t, world, cfg, board, out, Vec::new(), false);
                 } else {
-                    self.mode = Mode::Stranded;
+                    self.strand(board);
                 }
             }
         }
@@ -1000,6 +1290,7 @@ pub struct Fleet {
     pub t_s: f64,
     sinks: Vec<Box<dyn Notifier>>,
     true_map: Map2D,
+    auto_waiting: bool,
 }
 
 impl Fleet {
@@ -1008,6 +1299,7 @@ impl Fleet {
         Self {
             board: Blackboard::new(world.chargers.len()),
             true_map: world.true_map(),
+            auto_waiting: world.waiting.is_empty(),
             world,
             cfg,
             robots: Vec::new(),
@@ -1021,7 +1313,23 @@ impl Fleet {
         let id = self.robots.len();
         self.robots
             .push(Robot::new(id, start, goals, soc, &self.world, &self.cfg));
+        self.pick_waiting_spots();
         id
+    }
+    /// One waiting place per robot, unless the world came with its own.
+    fn pick_waiting_spots(&mut self) {
+        if !self.auto_waiting || !self.cfg.charger_queue {
+            return;
+        }
+        let goals: Vec<Vec2> = self.robots.iter().flat_map(|r| r.goals.iter().copied()).collect();
+        self.world.waiting = waiting_spots(
+            &self.world.map,
+            &self.world.chargers,
+            self.cfg.robot_radius_m,
+            self.cfg.dock_standoff_m,
+            &goals,
+            self.robots.len(),
+        );
     }
     /// Adds a notification sink (operator console, pager, webhook bridge, ...).
     pub fn add_sink(&mut self, n: Box<dyn Notifier>) {
@@ -1058,15 +1366,18 @@ impl Fleet {
         true
     }
     /// Appends a goal to a robot's mission while it runs. A robot already
-    /// parked after its last goal leaves the charger once charged.
+    /// parked at a charger leaves once charged, one parked elsewhere at once.
     pub fn add_goal(&mut self, robot: usize, goal: Vec2) {
         let r = &mut self.robots[robot];
         r.goals.push(goal);
         r.outcome.push(None);
         r.finished_goals = false;
-        if r.mode == Mode::Done {
-            r.mode = Mode::Charging;
+        match r.mode {
+            Mode::Done if r.charger.is_some() => r.mode = Mode::Charging,
+            Mode::Done | Mode::Clearing => r.dispatch = true,
+            _ => {}
         }
+        self.pick_waiting_spots();
     }
     /// Advances every robot by one control period.
     pub fn step(&mut self) {
@@ -1080,7 +1391,11 @@ impl Fleet {
                 .map(|r| Other {
                     id: r.id,
                     pos: r.pose.pos(),
-                    parked: !matches!(r.mode, Mode::Working | Mode::Returning),
+                    parked: match r.mode {
+                        Mode::Working | Mode::Returning => false,
+                        Mode::Queued | Mode::Clearing => r.wp >= r.path.len(),
+                        _ => true,
+                    },
                 })
                 .collect();
             self.robots[i].step(
@@ -1135,6 +1450,7 @@ mod tests {
             map,
             hidden: Vec::new(),
             chargers: vec![Pose2::new(0.5, 5.0, PI), Pose2::new(0.5, 8.0, PI)],
+            waiting: Vec::new(),
         }
     }
 
@@ -1253,6 +1569,83 @@ mod tests {
         assert!(!gw.is_empty() && gw.iter().all(|e| e.robot == 1), "{:#?}", f.log);
     }
 
+    /// Three robots, one charger, everybody has to charge mid-mission.
+    fn one_charger(queue: bool) -> Fleet {
+        let mut w = world();
+        w.chargers.truncate(1);
+        let mut c = cfg();
+        c.charger_queue = queue;
+        c.battery = BatteryModel {
+            capacity_wh: 80.0,
+            drive_wh_per_m: 1.0,
+            idle_w: 40.0,
+            charge_w: 6000.0,
+        };
+        let mut f = Fleet::new(w, c);
+        for (k, soc) in [0.60, 0.55, 0.65].into_iter().enumerate() {
+            let y = 3.5 + 1.5 * k as f64;
+            let goals = vec![Vec2::new(14.0, y), Vec2::new(5.0, y), Vec2::new(13.0, y + 1.0)];
+            f.add_robot(Pose2::new(3.0, y, 0.0), goals, soc);
+        }
+        f
+    }
+
+    #[test]
+    fn robots_take_turns_at_one_charger() {
+        let mut f = one_charger(true);
+        assert_eq!(f.world.waiting.len(), 3);
+        let mut queued_together = 0;
+        while f.t_s < 2000.0 && !f.all_finished() {
+            f.step();
+            queued_together = queued_together.max(f.board.queue.len());
+            let docked = f.robots.iter().filter(|r| r.charger.is_some() && r.path.is_empty());
+            assert!(docked.count() <= 1);
+            for i in 0..3 {
+                for j in 0..i {
+                    assert!(f.robots[i].pose.pos().dist(f.robots[j].pose.pos()) >= 0.7);
+                }
+            }
+        }
+        let log: Vec<String> = f.log.iter().map(|e| e.message()).collect();
+        assert!(
+            f.robots.iter().all(|r| r.mode == Mode::Done && r.reached() == 3),
+            "{log:#?}"
+        );
+        assert!(f.events("needs_assistance").is_empty(), "{log:#?}");
+        assert!(queued_together >= 1 && !f.events("waiting_for_charger").is_empty());
+        // finished robots cleared the dock and everyone ended up with a charge
+        assert!(!f.events("charger_yielded").is_empty(), "{log:#?}");
+        assert!(f.robots.iter().all(|r| r.battery.soc() > 0.5));
+        assert!(f.board.queue.is_empty());
+        // a robot parked away from the charger still takes a new job
+        let away = f.robots.iter().find(|r| r.charger.is_none()).unwrap().id;
+        f.add_goal(away, Vec2::new(5.0, 3.0));
+        assert!(f.run(4000.0));
+        assert_eq!(f.robots[away].reached(), 4);
+    }
+
+    #[test]
+    fn without_the_queue_a_taken_charger_strands_robots() {
+        let mut f = one_charger(false);
+        assert!(f.run(2000.0));
+        assert!(f.robots.iter().any(|r| r.mode == Mode::Stranded));
+    }
+
+    #[test]
+    fn the_emptiest_robot_charges_first() {
+        let mut f = one_charger(true);
+        // robot 0 is charging; 1 and 2 wait, 2 with less in the battery
+        f.robots[0].goals.clear();
+        f.robots[0].outcome.clear();
+        f.robots[0].battery.charge_wh = 20.0;
+        for (i, wh) in [(1, 25.0), (2, 22.0)] {
+            f.robots[i].battery.charge_wh = wh;
+        }
+        f.run(300.0);
+        let docked: Vec<usize> = f.events("docked").iter().map(|e| e.robot).collect();
+        assert_eq!(docked[..3], [0, 2, 1], "{docked:?}");
+    }
+
     #[test]
     fn obstacles_and_goals_can_change_while_running() {
         let mut f = Fleet::new(world(), cfg());
@@ -1281,6 +1674,81 @@ mod tests {
 
     /// Random obstacles and goals thrown into a running fleet: no panic, no
     /// robot inside an obstacle it could have avoided, no robots touching.
+    #[test]
+    fn an_idle_robot_lets_an_urgent_one_charge_first() {
+        let mut f = one_charger(true);
+        f.robots.truncate(2);
+        // robot 0 has nothing to do and docks first; robot 1 still has to work
+        f.robots[0].goals.clear();
+        f.robots[0].outcome.clear();
+        f.robots[0].battery.charge_wh = 40.0;
+        f.robots[1].battery.charge_wh = 24.0;
+        assert!(f.run(600.0));
+        let of = |k: &str| -> Vec<usize> { f.events(k).iter().map(|e| e.robot).collect() };
+        assert_eq!(of("docked")[..3], [0, 1, 0], "{:?}", of("docked"));
+        assert_eq!(of("charger_yielded")[0], 0);
+        assert!(f.robots.iter().all(|r| r.mode == Mode::Done));
+        assert_eq!(f.robots[1].reached(), 3);
+    }
+
+    #[test]
+    fn many_robots_share_one_charger() {
+        // 40 missions with random jobs, spread over threads
+        std::thread::scope(|sc| {
+            for seed in 0..8 {
+                sc.spawn(move || (0..5).for_each(|round| shared_charger(100 + 5 * seed + round)));
+            }
+        });
+    }
+
+    fn shared_charger(seed: u64) {
+        let mut rng = crate::rng::Rng::new(seed);
+        let mut w = crate::scenes::ops_floor();
+        w.chargers.truncate(1);
+        w.hidden.clear();
+        let mut c = crate::scenes::ops_demo().cfg;
+        c.battery.idle_w = 40.0;
+        let map = w.map.clone();
+        let mut f = Fleet::new(w, c);
+        for k in 0..4 {
+            let mut goals = Vec::new();
+            while goals.len() < 4 {
+                let g = Vec2::new(rng.range(0.5, 19.5), rng.range(0.5, 11.5));
+                if map.is_free(g, 0.5) {
+                    goals.push(g);
+                }
+            }
+            let start = Pose2::new(4.6, 1.5 + 2.4 * k as f64, 0.0);
+            f.add_robot(start, goals, rng.range(0.4, 1.0));
+        }
+        while f.t_s < 3000.0 && !f.all_finished() {
+            f.step();
+            for i in 0..4 {
+                for j in 0..i {
+                    let gap = f.robots[i].pose.pos().dist(f.robots[j].pose.pos());
+                    assert!(gap >= 0.7, "seed {seed}, t {:.1}: gap {gap}", f.t_s);
+                }
+            }
+        }
+        let bad: Vec<String> = f
+            .robots
+            .iter()
+            .filter(|r| r.mode != Mode::Done || r.reached() != 4)
+            .map(|r| {
+                format!(
+                    "{} {:?} at {:?} reached {} soc {:.2}",
+                    r.id,
+                    r.mode,
+                    r.pose,
+                    r.reached(),
+                    r.battery.soc()
+                )
+            })
+            .collect();
+        let tail: Vec<String> = f.log.iter().rev().take(8).map(|e| e.message()).collect();
+        assert!(bad.is_empty(), "seed {seed}, t {:.0}: {bad:#?} {tail:#?}", f.t_s);
+    }
+
     #[test]
     fn survives_random_edits() {
         // 40 missions, spread over threads
