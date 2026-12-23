@@ -21,6 +21,9 @@
 //! * **detects lack of progress** (something its sensor cannot see: glass,
 //!   low pallets) and climbs a [`RecoveryLadder`]: wait, back up and mark the
 //!   spot, back up further, finally skip the goal and ask for help;
+//! * **shares the work** ([`MissionConfig::auto_assign`]): open jobs are spread
+//!   over the fleet by [`crate::dispatch`] and again whenever something changes;
+//!   the jobs of a stranded robot go to the others;
 //! * **notifies**: every decision is an [`Event`] sent to the fleet's
 //!   [`Notifier`]s, and every obstacle it finds is posted on the
 //!   [`Blackboard`] so the other robots replan around it before they get there.
@@ -48,6 +51,7 @@
 //! ```
 
 use crate::battery::{Battery, BatteryModel, EnergyCheck, ReturnPolicy};
+use crate::dispatch::{assign, Worker};
 use crate::docking::{plan_dock, pre_dock_pose, waiting_spots};
 use crate::events::{AreaReport, Blackboard, Event, EventKind, Notifier, QueueEntry, ReportReason};
 use crate::geometry::{path_length, point_segment_distance, Map2D, Obstacle, Pose2, Vec2};
@@ -123,6 +127,9 @@ pub struct MissionConfig {
     /// back out of the way when two robots cannot get past each other; off, they
     /// only try to drive around one another
     pub pull_over: bool,
+    /// treat the goals of all robots as one pool of jobs and keep assigning them
+    /// to whoever gets them done soonest; off, every robot keeps its own list
+    pub auto_assign: bool,
 }
 
 impl Default for MissionConfig {
@@ -144,6 +151,7 @@ impl Default for MissionConfig {
             share_reports: true,
             charger_queue: true,
             pull_over: true,
+            auto_assign: false,
         }
     }
 }
@@ -242,6 +250,8 @@ pub struct Robot {
     blocked_t: f64,
     /// while yielding: the robot let through, and where the two met
     yield_to: Option<(usize, Vec2)>,
+    /// leave the charger at this state of charge
+    leave_soc: f64,
 }
 
 /// Another robot as seen by one robot.
@@ -295,6 +305,9 @@ const STANDOFF_OVER_S: f64 = 15.0;
 
 /// Progress windows without getting past another robot before an operator is called.
 const STANDOFF_HELP: usize = 10;
+
+/// A robot without jobs takes new ones without charging first above this.
+const ON_CALL_SOC: f64 = 0.5;
 
 type Out = Vec<Event>;
 
@@ -365,6 +378,7 @@ impl Robot {
             standoff: 0,
             blocked_t: 0.0,
             yield_to: None,
+            leave_soc: cfg.policy.resume_soc,
         };
         r.rebuild(world, cfg);
         r
@@ -687,6 +701,55 @@ impl Robot {
         }
         self.mode = Mode::Returning;
         self.set_path(prefix, main);
+    }
+
+    /// What it is doing, or will go on with after yielding or recovering.
+    fn task(&self) -> Mode {
+        match self.mode {
+            Mode::Yielding | Mode::Recovering => self.resume_mode,
+            m => m,
+        }
+    }
+
+    /// Goals up to here stay with the robot: finished ones and the one it is
+    /// driving to.
+    fn committed(&self) -> usize {
+        let driving = self.started && self.task() == Mode::Working && self.next_goal < self.goals.len();
+        self.next_goal + usize::from(driving)
+    }
+
+    /// Without jobs and with enough in the battery to start on one right away.
+    fn on_call(&self) -> bool {
+        self.finished_goals && self.battery.soc() >= ON_CALL_SOC
+    }
+
+    /// Swaps the goals it has not started on for `goals`.
+    fn set_open_goals(&mut self, goals: Vec<Vec2>, cfg: &MissionConfig) {
+        let keep = self.committed();
+        self.goals.truncate(keep);
+        self.goals.extend(goals);
+        self.outcome.resize(keep, None);
+        self.outcome.resize(self.goals.len(), None);
+        let work = self.next_goal < self.goals.len();
+        if work && self.finished_goals {
+            let ready = self.on_call();
+            self.finished_goals = false;
+            match self.task() {
+                Mode::Done if self.charger.is_some() => {
+                    self.mode = Mode::Charging;
+                    self.leave_soc = ON_CALL_SOC.min(cfg.policy.resume_soc);
+                }
+                Mode::Done | Mode::Clearing => self.dispatch = true,
+                Mode::Returning | Mode::Queued => self.dispatch = ready,
+                _ => {}
+            }
+        } else if !work && self.started && !self.finished_goals && self.task() != Mode::Working {
+            // it was going to charge and carry on, now it can stay there
+            self.finished_goals = true;
+            if self.mode == Mode::Charging {
+                self.mode = Mode::Done;
+            }
+        }
     }
 
     /// Stops for good and frees everything others may be waiting for.
@@ -1061,7 +1124,8 @@ impl Robot {
             Mode::Stranded => return,
             Mode::Charging => {
                 self.battery.charge(dt);
-                if self.battery.soc() >= cfg.policy.resume_soc - 1e-9 {
+                if self.battery.soc() >= self.leave_soc - 1e-9 {
+                    self.leave_soc = cfg.policy.resume_soc;
                     self.emit(
                         out,
                         t,
@@ -1427,6 +1491,12 @@ pub struct Fleet {
     sinks: Vec<Box<dyn Notifier>>,
     true_map: Map2D,
     auto_waiting: bool,
+    /// something changed that may call for another assignment
+    reassign: bool,
+    /// jobs robots have given up on, `(robot, job)`
+    refused: Vec<(usize, Vec2)>,
+    /// distance fields around jobs, valid for this many reports
+    fields: (usize, Vec<(Vec2, Vec<f64>)>),
 }
 
 impl Fleet {
@@ -1436,6 +1506,9 @@ impl Fleet {
             board: Blackboard::new(world.chargers.len()),
             true_map: world.true_map(),
             auto_waiting: world.waiting.is_empty(),
+            reassign: true,
+            refused: Vec::new(),
+            fields: (0, Vec::new()),
             world,
             cfg,
             robots: Vec::new(),
@@ -1450,6 +1523,7 @@ impl Fleet {
         self.robots
             .push(Robot::new(id, start, goals, soc, &self.world, &self.cfg));
         self.pick_waiting_spots();
+        self.reassign = true;
         id
     }
     /// One waiting place per robot, unless the world came with its own.
@@ -1499,12 +1573,38 @@ impl Fleet {
             }
         }
         self.board.reports.retain(|a| a.obstacle != *o);
+        self.fields.1.clear();
+        self.reassign = true;
         true
+    }
+    /// Adds a job for whichever robot gets it done soonest. Without
+    /// [`MissionConfig::auto_assign`] it goes to the nearest robot in working order.
+    pub fn add_job(&mut self, job: Vec2) {
+        let near = (0..self.robots.len()).min_by(|a, b| {
+            let d = |i: usize| {
+                let r = &self.robots[i];
+                (r.mode == Mode::Stranded, r.pose.pos().dist(job))
+            };
+            let (a, b) = (d(*a), d(*b));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+        });
+        if let Some(i) = near {
+            self.add_goal(i, job);
+        }
     }
     /// Appends a goal to a robot's mission while it runs. A robot already
     /// parked at a charger leaves once charged, one parked elsewhere at once.
     pub fn add_goal(&mut self, robot: usize, goal: Vec2) {
         let r = &mut self.robots[robot];
+        if self.cfg.auto_assign {
+            // into the pool, and on to the right robot
+            r.goals.push(goal);
+            r.outcome.push(None);
+            self.reassign = true;
+            self.share_jobs();
+            self.pick_waiting_spots();
+            return;
+        }
         r.goals.push(goal);
         r.outcome.push(None);
         r.finished_goals = false;
@@ -1518,7 +1618,9 @@ impl Fleet {
     }
     /// Advances every robot by one control period.
     pub fn step(&mut self) {
+        self.share_jobs();
         self.t_s += self.cfg.dt_s;
+        let first = self.log.len();
         for i in 0..self.robots.len() {
             let mut out = Vec::new();
             let others: Vec<Other> = self.robots.iter().filter(|r| r.id != i).map(Other::new).collect();
@@ -1537,6 +1639,181 @@ impl Fleet {
                 }
                 self.log.push(e);
             }
+        }
+        if self.cfg.auto_assign {
+            self.take_over_jobs(first);
+            self.share_jobs();
+        }
+    }
+
+    fn notify(&mut self, robot: usize, kind: EventKind) {
+        let e = Event {
+            t_s: self.t_s,
+            robot,
+            kind,
+        };
+        for s in &mut self.sinks {
+            s.notify(&e);
+        }
+        self.log.push(e);
+    }
+
+    /// Looks through the events from `first` on for reasons to assign again and
+    /// for jobs a robot gave up on that another one can still try.
+    fn take_over_jobs(&mut self, first: usize) {
+        let mut given_up = Vec::new();
+        for e in &self.log[first..] {
+            match e.kind {
+                EventKind::GoalReached { .. }
+                | EventKind::ReturningToCharger { .. }
+                | EventKind::WaitingForCharger { .. }
+                | EventKind::Docked { .. }
+                | EventKind::Resumed { .. }
+                | EventKind::PathBlocked { .. }
+                | EventKind::MissionComplete { .. }
+                | EventKind::NeedsAssistance { .. } => self.reassign = true,
+                EventKind::GoalSkipped { goal } => given_up.push((e.robot, goal)),
+                _ => {}
+            }
+        }
+        // from the back, so that the indices stay valid
+        for (i, k) in given_up.into_iter().rev() {
+            self.reassign = true;
+            let job = self.robots[i].goals[k];
+            self.refused.push((i, job));
+            let other = self.robots.iter().any(|r| {
+                r.mode != Mode::Stranded
+                    && !self.refused.contains(&(r.id, job))
+                    && r.plan(r.pose.pos(), job, &self.cfg).is_some()
+            });
+            if other {
+                let r = &mut self.robots[i];
+                r.goals.remove(k);
+                r.outcome.remove(k);
+                r.next_goal -= 1;
+                r.goals.push(job);
+                r.outcome.push(None);
+                self.notify(i, EventKind::JobsHandedOver { jobs: 1 });
+            }
+        }
+    }
+
+    /// Spreads all jobs nobody is driving to over the robots.
+    fn share_jobs(&mut self) {
+        if !self.cfg.auto_assign || !std::mem::take(&mut self.reassign) {
+            return;
+        }
+        let ids: Vec<usize> = (0..self.robots.len())
+            .filter(|&i| self.robots[i].mode != Mode::Stranded)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut jobs: Vec<Vec2> = Vec::new();
+        for i in 0..self.robots.len() {
+            let r = &mut self.robots[i];
+            let keep = r.committed();
+            jobs.extend_from_slice(&r.goals[keep..]);
+            let n = r.goals.len() - keep;
+            if r.mode == Mode::Stranded && n > 0 {
+                r.goals.truncate(keep);
+                r.outcome.truncate(keep);
+                self.notify(i, EventKind::JobsHandedOver { jobs: n });
+            }
+        }
+        let between = self.travel_times(&jobs);
+        let workers: Vec<Worker> = ids.iter().map(|&i| self.worker(&self.robots[i], &jobs)).collect();
+        for (i, route) in ids.into_iter().zip(assign(&workers, &between)) {
+            let goals = route.into_iter().map(|j| jobs[j]).collect();
+            self.robots[i].set_open_goals(goals, &self.cfg);
+        }
+    }
+
+    /// Driving times between jobs [s]; keeps the distance fields for the next call.
+    fn travel_times(&mut self, jobs: &[Vec2]) -> Vec<Vec<f64>> {
+        let seen = self.board.reports.len();
+        if self.fields.0 != seen {
+            self.fields = (seen, Vec::new());
+        }
+        self.fields.1.retain(|(p, _)| jobs.contains(p));
+        if jobs.iter().any(|j| self.fields.1.iter().all(|(p, _)| p != j)) {
+            let mut map = self.world.map.clone();
+            map.obstacles.extend(self.board.reports.iter().map(|r| r.obstacle));
+            let grid = OccupancyGrid::from_map(&map, self.cfg.grid_res_m, self.cfg.robot_radius_m);
+            for j in jobs {
+                if self.fields.1.iter().all(|(p, _)| p != j) {
+                    let at = snap(&grid, *j, 0.3).unwrap_or(*j);
+                    self.fields.1.push((*j, distance_field(&grid, &[at])));
+                }
+            }
+        }
+        jobs.iter()
+            .map(|a| jobs.iter().map(|b| self.drive_time(*a, *b)).collect())
+            .collect()
+    }
+
+    /// Driving time from `from` to `job`, whose distance field is known.
+    fn drive_time(&self, from: Vec2, job: Vec2) -> f64 {
+        const NO_WAY_S: f64 = 1e4;
+        let Some((_, field)) = self.fields.1.iter().find(|(p, _)| *p == job) else {
+            return NO_WAY_S;
+        };
+        let grid = &self.robots[0].grid;
+        let mut d = field_at(grid, field, from);
+        if !d.is_finite() {
+            // inside the margin around an obstacle
+            d = nearest_free(grid, from, 1.0).map_or(d, |q| field_at(grid, field, q) + q.dist(from));
+        }
+        if d.is_finite() {
+            d / self.cfg.speed_mps
+        } else {
+            NO_WAY_S
+        }
+    }
+
+    /// What `r` can offer: when and where it is free, and how far it gets then.
+    fn worker(&self, r: &Robot, jobs: &[Vec2]) -> Worker {
+        let cfg = &self.cfg;
+        let v = cfg.speed_mps;
+        // energy per second of driving, and what a full battery is good for
+        let use_w = (cfg.battery.drive_wh_per_m * v * 3600.0 + cfg.battery.idle_w) * cfg.policy.safety_factor.max(1.0);
+        let range = |wh: f64, home_m: f64| {
+            let spare = wh - cfg.policy.required_wh(&cfg.battery, home_m);
+            (spare * 3600.0 / use_w).max(0.0)
+        };
+        let left = r.remaining_m();
+        let charging = !r.on_call() && matches!(r.task(), Mode::Returning | Mode::Queued | Mode::Charging | Mode::Done);
+        let (at, ready_s, range_s) = if charging {
+            let dock = r.charger.map_or(r.pose.pos(), |c| self.world.chargers[c].pos());
+            let full = Battery::new(cfg.battery, cfg.policy.resume_soc);
+            let wait = match r.task() {
+                Mode::Queued => self.board.expected_wait_s(
+                    r.id,
+                    self.t_s,
+                    Battery::new(cfg.battery, 0.2).time_to_soc_s(cfg.policy.resume_soc),
+                ),
+                _ => 0.0,
+            };
+            let drive = if r.path.is_empty() { 0.0 } else { left / v };
+            let ready = drive + wait + r.battery.time_to_soc_s(cfg.policy.resume_soc);
+            (dock, ready, range(full.charge_wh, 0.0))
+        } else if r.committed() > r.next_goal {
+            let g = r.goals[r.next_goal];
+            let wh = r.battery.charge_wh - left * cfg.battery.drive_wh_per_m;
+            (g, left / v, range(wh, r.dist_home(g, cfg)))
+        } else {
+            (r.pose.pos(), 0.0, range(r.battery.charge_wh, r.distance_home_m(cfg)))
+        };
+        let home = r.dist_home(at, cfg);
+        Worker {
+            ready_s,
+            to_job_s: jobs.iter().map(|j| self.drive_time(at, *j)).collect(),
+            range_s,
+            charge_trip_s: if home.is_finite() { 2.0 * home / v } else { 0.0 },
+            charge_ratio: use_w / cfg.battery.charge_w,
+            refused: (0..jobs.len())
+                .filter(|&j| self.refused.contains(&(r.id, jobs[j])))
+                .collect(),
         }
     }
     /// True when every robot is done or stranded.
@@ -1868,23 +2145,82 @@ mod tests {
         assert!(!f.events("needs_assistance").is_empty());
     }
 
+    /// Three robots in the hall, all jobs on the list of robot 0.
+    fn uneven(auto_assign: bool) -> Fleet {
+        let mut c = cfg();
+        c.auto_assign = auto_assign;
+        let mut f = Fleet::new(world(), c);
+        let jobs = vec![
+            Vec2::new(14.0, 2.0),
+            Vec2::new(5.0, 9.0),
+            Vec2::new(14.0, 9.0),
+            Vec2::new(5.0, 4.0),
+            Vec2::new(10.0, 9.0),
+            Vec2::new(10.0, 4.0),
+        ];
+        f.add_robot(Pose2::new(3.0, 3.2, 0.0), jobs, 1.0);
+        f.add_robot(Pose2::new(3.0, 5.0, 0.0), Vec::new(), 1.0);
+        f.add_robot(Pose2::new(3.0, 8.0, 0.0), Vec::new(), 1.0);
+        f
+    }
+    fn jobs_done(f: &Fleet) -> usize {
+        f.robots.iter().map(|r| r.reached()).sum()
+    }
+
+    #[test]
+    fn shared_jobs_finish_sooner() {
+        let (mut own, mut shared) = (uneven(false), uneven(true));
+        assert!(own.run(900.0) && shared.run(900.0));
+        assert_eq!((jobs_done(&own), jobs_done(&shared)), (6, 6));
+        // the time that counts is that of the last job; then they queue for two chargers
+        let last = |f: &Fleet| f.events("goal_reached").last().unwrap().t_s;
+        assert!(last(&shared) < 0.7 * last(&own), "{} vs {}", last(&shared), last(&own));
+        // a late job goes to a robot already parked, and still gets done
+        shared.add_job(Vec2::new(12.0, 5.5));
+        assert!(!shared.all_finished());
+        assert!(shared.run(1800.0));
+        assert_eq!(jobs_done(&shared), 7);
+    }
+
+    #[test]
+    fn the_others_take_over_from_a_stranded_robot() {
+        let mut f = uneven(true);
+        f.run(3.0);
+        let lost = (0..3).max_by_key(|&i| f.robots[i].goals.len()).unwrap();
+        assert!(f.robots[lost].goals.len() >= 2);
+        f.robots[lost].battery.charge_wh = 0.0;
+        assert!(f.run(900.0));
+        assert_eq!(f.robots[lost].mode, Mode::Stranded);
+        assert_eq!(jobs_done(&f), 6);
+        assert_eq!(f.events("jobs_handed_over").len(), 1);
+        // nobody left: the jobs stay open and the run still ends
+        let mut f = uneven(true);
+        f.run(3.0);
+        for r in &mut f.robots {
+            r.battery.charge_wh = 0.0;
+        }
+        assert!(f.run(900.0));
+        assert!(jobs_done(&f) < 6);
+    }
+
     #[test]
     fn many_robots_share_one_charger() {
         // 40 missions with random jobs, spread over threads
         std::thread::scope(|sc| {
             for seed in 0..8 {
-                sc.spawn(move || (0..5).for_each(|round| shared_charger(100 + 5 * seed + round)));
+                sc.spawn(move || (0..5).for_each(|round| shared_charger(100 + 5 * seed + round, seed % 2 == 1)));
             }
         });
     }
 
-    fn shared_charger(seed: u64) {
+    fn shared_charger(seed: u64, auto_assign: bool) {
         let mut rng = crate::rng::Rng::new(seed);
         let mut w = crate::scenes::ops_floor();
         w.chargers.truncate(1);
         w.hidden.clear();
         let mut c = crate::scenes::ops_demo().cfg;
         c.battery.idle_w = 40.0;
+        c.auto_assign = auto_assign;
         let map = w.map.clone();
         let mut f = Fleet::new(w, c);
         for k in 0..4 {
@@ -1910,7 +2246,7 @@ mod tests {
         let bad: Vec<String> = f
             .robots
             .iter()
-            .filter(|r| r.mode != Mode::Done || r.reached() != 4)
+            .filter(|r| r.mode != Mode::Done || (!auto_assign && r.reached() != 4))
             .map(|r| {
                 format!(
                     "{} {:?} at {:?} reached {} soc {:.2}",
@@ -1923,6 +2259,7 @@ mod tests {
             })
             .collect();
         let tail: Vec<String> = f.log.iter().rev().take(8).map(|e| e.message()).collect();
+        assert_eq!(jobs_done(&f), 16);
         assert!(bad.is_empty(), "seed {seed}, t {:.0}: {bad:#?} {tail:#?}", f.t_s);
     }
 
@@ -1940,6 +2277,7 @@ mod tests {
         let mut rng = crate::rng::Rng::new(5 + seed);
         for round in 0..rounds {
             let mut f = crate::scenes::ops_demo();
+            f.cfg.auto_assign = round % 2 == 1;
             for k in 0..2500 {
                 f.step();
                 let gap = f.robots[0].pose.pos().dist(f.robots[1].pose.pos());
