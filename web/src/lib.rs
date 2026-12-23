@@ -1294,7 +1294,8 @@ pub extern "C" fn ops_clear() {
 /// recovery (a stuck robot asks for help at once), 3 return to charge at a fixed
 /// 20 % instead of from the energy needed to get home, 4 no charger queue (a robot
 /// that finds every charger taken asks for help), 5 robots do not back out of each
-/// other's way, 6 everything on and all jobs shared by the fleet.
+/// other's way, 6 everything on and all jobs shared by the fleet,
+/// 7 robots do not mind people.
 ///
 /// Input buffer: `n_hidden, [kind a b c d visible].., n_chargers, [x y th]..,
 /// n_robots, [x y th soc n_goals [x y]..]..`. Returns 999 when it is too short.
@@ -1341,6 +1342,7 @@ fn ops_build(map: &Map2D, input: &[f64], policy: u32, capacity_wh: f64, sensor_m
         auto_assign: policy == 6,
         ..Default::default()
     };
+    cfg.people.enabled = policy != 7;
     if policy == 2 {
         cfg.ladder = RecoveryLadder::new(vec![RecoveryAction::RequestHelp]);
     }
@@ -1413,6 +1415,17 @@ pub extern "C" fn ops_remove_hidden(kind: u32, a: f64, b: f64, c: f64, d: f64) {
 
 /// Sends an extra goal to robot `robot` of every fleet.
 #[no_mangle]
+pub extern "C" fn ops_people(n: u32, seed: u32) {
+    with(|s| {
+        for f in &mut s.ops {
+            f.add_people(n as usize, seed as u64);
+        }
+    })
+}
+
+/// Sends robot `robot` of every fleet to another goal (into the pool where
+/// jobs are shared).
+#[no_mangle]
 pub extern "C" fn ops_add_goal(robot: u32, x: f64, y: f64) {
     with(|s| {
         for f in &mut s.ops {
@@ -1482,7 +1495,15 @@ pub extern "C" fn ops_get(i: u32) -> u32 {
                 bufs[2].extend_from_slice(&[r.id as f64, g.x, g.y, o]);
             }
         }
-        bufs[3].extend_from_slice(&[f.t_s, f.board.reports.len() as f64]);
+        bufs[3].extend_from_slice(&[
+            f.t_s,
+            f.board.reports.len() as f64,
+            f.contacts as f64,
+            f.closest_person_m,
+        ]);
+        for p in &f.people {
+            bufs[3].extend_from_slice(&[p.pos.x, p.pos.y, p.facing.x, p.facing.y]);
+        }
         if f.cfg.charger_queue {
             push_pts(&mut bufs[5], &f.world.waiting);
         }
@@ -1563,7 +1584,7 @@ mod tests {
     fn unattended_fleets() {
         ops_clear();
         write(&ops_input());
-        for policy in 0..7 {
+        for policy in 0..8 {
             assert_eq!(ops_add(policy, 120.0, 1.5), policy);
         }
         ops_step(20);
@@ -1589,6 +1610,21 @@ mod tests {
         assert!(text.contains("\"kind\":\"returning_to_charger\""));
         write(&[3.0, 1.0]);
         assert_eq!(ops_add(0, 120.0, 1.5), 999);
+    }
+
+    #[test]
+    fn people_in_the_way() {
+        ops_clear();
+        write(&ops_input());
+        assert_eq!((ops_add(0, 120.0, 1.5), ops_add(7, 120.0, 1.5)), (0, 1));
+        ops_people(5, 1);
+        ops_step(20_000);
+        assert_eq!(ops_get(0), 1);
+        let minds = read(3);
+        assert_eq!(minds.len(), 4 + 4 * 5);
+        assert!(minds[2] == 0.0 && minds[3] > 0.2, "{minds:?}");
+        ops_get(1);
+        assert!(read(3)[2] > 0.0);
     }
 
     #[test]

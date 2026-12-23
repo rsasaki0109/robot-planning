@@ -30,6 +30,7 @@ pub mod grid;
 pub mod hybrid_astar;
 pub mod mission;
 pub mod multi_robot;
+pub mod people;
 pub mod recovery;
 pub mod reeds_shepp;
 #[cfg(feature = "render")]

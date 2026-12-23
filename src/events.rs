@@ -126,6 +126,16 @@ pub enum EventKind {
         /// the robot that may go first
         to: usize,
     },
+    /// a person is in the way
+    PersonInTheWay {
+        /// what the robot does about it
+        action: &'static str,
+    },
+    /// the robot has touched a person
+    TouchedPerson {
+        /// where
+        at: Vec2,
+    },
     /// jobs this robot cannot do go to the others
     JobsHandedOver {
         /// how many
@@ -173,6 +183,8 @@ impl EventKind {
             EventKind::GivingWay { .. } => "giving_way",
             EventKind::PullingOver { .. } => "pulling_over",
             EventKind::JobsHandedOver { .. } => "jobs_handed_over",
+            EventKind::PersonInTheWay { .. } => "person_in_the_way",
+            EventKind::TouchedPerson { .. } => "touched_person",
             EventKind::Rerouted { .. } => "rerouted",
             EventKind::NeedsAssistance { .. } => "needs_assistance",
             EventKind::MissionComplete { .. } => "mission_complete",
@@ -181,7 +193,7 @@ impl EventKind {
     /// Default severity.
     pub fn severity(&self) -> Severity {
         match self {
-            EventKind::NeedsAssistance { .. } => Severity::Critical,
+            EventKind::NeedsAssistance { .. } | EventKind::TouchedPerson { .. } => Severity::Critical,
             EventKind::BatteryLow { .. }
             | EventKind::GoalSkipped { .. }
             | EventKind::PathBlocked { .. }
@@ -197,6 +209,7 @@ impl EventKind {
             EventKind::PathBlocked { at }
             | EventKind::DeadEnd { at, .. }
             | EventKind::Stuck { at, .. }
+            | EventKind::TouchedPerson { at }
             | EventKind::NeedsAssistance { at, .. } => Some(*at),
             _ => None,
         }
@@ -242,6 +255,8 @@ impl Event {
             EventKind::Stuck { at: p, for_s } => format!("no progress for {for_s:.0} s at {}", at(p)),
             EventKind::Recovery { action, attempt } => format!("recovery #{attempt}: {}", action.label()),
             EventKind::GivingWay { to } => format!("giving way to robot {to}"),
+            EventKind::PersonInTheWay { action } => format!("person in the way, {action}"),
+            EventKind::TouchedPerson { at: p } => format!("touched a person at {}", at(p)),
             EventKind::JobsHandedOver { jobs } => {
                 format!(
                     "{jobs} job{} handed over to the other robots",
