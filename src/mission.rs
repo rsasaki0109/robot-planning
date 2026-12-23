@@ -24,6 +24,8 @@
 //! * **shares the work** ([`MissionConfig::auto_assign`]): open jobs are spread
 //!   over the fleet by [`crate::dispatch`] and again whenever something changes;
 //!   the jobs of a stranded robot go to the others;
+//! * **minds people** ([`crate::people`]): slows down near them, lets them
+//!   cross, and drives around or backs out when somebody stays in the way;
 //! * **notifies**: every decision is an [`Event`] sent to the fleet's
 //!   [`Notifier`]s, and every obstacle it finds is posted on the
 //!   [`Blackboard`] so the other robots replan around it before they get there.
@@ -56,6 +58,7 @@ use crate::docking::{plan_dock, pre_dock_pose, waiting_spots};
 use crate::events::{AreaReport, Blackboard, Event, EventKind, Notifier, QueueEntry, ReportReason};
 use crate::geometry::{path_length, point_segment_distance, Map2D, Obstacle, Pose2, Vec2};
 use crate::grid::{astar, distance_field, field_at, nearest_free, prune_line_of_sight, OccupancyGrid};
+use crate::people::{safe_speed, PeopleConfig, Person};
 use crate::recovery::{backout_path, is_reversal, ProgressMonitor, RecoveryAction, RecoveryLadder};
 
 /// An obstacle missing from the floor plan.
@@ -130,6 +133,8 @@ pub struct MissionConfig {
     /// treat the goals of all robots as one pool of jobs and keep assigning them
     /// to whoever gets them done soonest; off, every robot keeps its own list
     pub auto_assign: bool,
+    /// behaviour around people
+    pub people: PeopleConfig,
 }
 
 impl Default for MissionConfig {
@@ -152,6 +157,7 @@ impl Default for MissionConfig {
             charger_queue: true,
             pull_over: true,
             auto_assign: false,
+            people: PeopleConfig::default(),
         }
     }
 }
@@ -252,6 +258,21 @@ pub struct Robot {
     yield_to: Option<(usize, Vec2)>,
     /// leave the charger at this state of charge
     leave_soc: f64,
+    /// held up by a person
+    held: Held,
+}
+
+/// An encounter with a person who keeps the robot from getting on.
+#[derive(Debug, Clone, Copy, Default)]
+struct Held {
+    since: f64,
+    last: f64,
+    next_try: f64,
+    tries: usize,
+    /// least way left to the goal so far [m]
+    left_m: f64,
+    active: bool,
+    called: bool,
 }
 
 /// Another robot as seen by one robot.
@@ -261,6 +282,8 @@ struct Other {
     pos: Vec2,
     /// not going to move by itself (charging, done, stranded, waiting)
     parked: bool,
+    /// has finished everything
+    done: bool,
     /// on its way out of our way
     yielding: bool,
     /// where it is about to drive: the next [`LOOKAHEAD_M`] of its path
@@ -268,6 +291,17 @@ struct Other {
 }
 
 impl Other {
+    /// A person as something to pull over for: assumed to go on straight ahead.
+    fn person(k: usize, p: &Person) -> Self {
+        Self {
+            id: PERSON_ID + k,
+            pos: p.pos,
+            parked: false,
+            done: false,
+            yielding: false,
+            ahead: (0..=20).map(|k| p.pos + p.facing * (0.2 * k as f64)).collect(),
+        }
+    }
     fn new(r: &Robot) -> Self {
         let parked = match r.mode {
             Mode::Working | Mode::Returning => false,
@@ -290,6 +324,7 @@ impl Other {
             id: r.id,
             pos: r.pose.pos(),
             parked,
+            done: r.mode == Mode::Done,
             yielding: r.mode == Mode::Yielding,
             ahead,
         }
@@ -305,6 +340,13 @@ const STANDOFF_OVER_S: f64 = 15.0;
 
 /// Progress windows without getting past another robot before an operator is called.
 const STANDOFF_HELP: usize = 10;
+
+/// [`Other::id`] of the first person.
+const PERSON_ID: usize = usize::MAX / 2;
+/// A person in the way this long is worth a call [s].
+const PERSON_HELP_S: f64 = 60.0;
+/// An encounter with a person is over after this long without one [s].
+const PERSON_OVER_S: f64 = 10.0;
 
 /// A robot without jobs takes new ones without charging first above this.
 const ON_CALL_SOC: f64 = 0.5;
@@ -379,6 +421,7 @@ impl Robot {
             blocked_t: 0.0,
             yield_to: None,
             leave_soc: cfg.policy.resume_soc,
+            held: Held::default(),
         };
         r.rebuild(world, cfg);
         r
@@ -595,6 +638,20 @@ impl Robot {
             self.set_path(prefix, p);
             return;
         }
+    }
+
+    /// Is there energy for the next goal and the way home from there?
+    fn can_do_next(&self, t: f64, cfg: &MissionConfig, board: &Blackboard) -> bool {
+        let Some(&g) = self.goals.get(self.next_goal) else {
+            return true;
+        };
+        // one that cannot be reached is not a matter of charging
+        self.plan(self.pose.pos(), g, cfg).is_none_or(|p| {
+            // the undocking comes on top
+            let leg = path_length(&p) + 2.0 * cfg.dock_standoff_m;
+            cfg.policy
+                .can_afford(&self.battery_after_wait(t, cfg, board), leg, self.dist_home(g, cfg))
+        })
     }
 
     fn skip_goal(&mut self, t: f64, out: &mut Out) {
@@ -950,10 +1007,19 @@ impl Robot {
         true
     }
 
-    /// `parked`: robots that will not move out of the way either.
-    fn detour_around(&mut self, other: Vec2, parked: &[Vec2], cfg: &MissionConfig) -> bool {
+    /// Drives around `other` with `keep` metres between the centres.
+    /// `parked`: robots that will not move out of the way either. Refuses if
+    /// that takes more than `max_extra_m`, or energy needed to get home.
+    fn detour_around(
+        &mut self,
+        other: Vec2,
+        keep: f64,
+        parked: &[Vec2],
+        max_extra_m: f64,
+        cfg: &MissionConfig,
+    ) -> bool {
         let rem = crate::trajectory::densify(&self.remaining_path(), 0.2);
-        let clear = 2.0 * cfg.robot_radius_m + 0.5;
+        let clear = keep + 0.25;
         let Some(near) = (0..rem.len()).min_by(|a, b| rem[*a].dist(other).total_cmp(&rem[*b].dist(other))) else {
             return false;
         };
@@ -962,7 +1028,7 @@ impl Robot {
         let k = (near..rem.len())
             .find(|k| rem[*k].dist(other) > clear && clear_of_all(k))
             // the end of the path may be closer, as long as we can stand there
-            .or_else(|| (rem[last].dist(other) > 2.0 * cfg.robot_radius_m + 0.2).then_some(last));
+            .or_else(|| (rem[last].dist(other) > keep - 0.05).then_some(last));
         let Some(k) = k else {
             return false; // it is parked on our goal: wait
         };
@@ -970,8 +1036,8 @@ impl Robot {
         for o in parked.iter().filter(|o| o.dist(other) > 1e-9) {
             tmp = tmp.circle(o.x, o.y, cfg.robot_radius_m + 0.25);
         }
-        // inflated by our radius this keeps more than the stop distance (2r + 0.1)
-        tmp = tmp.circle(other.x, other.y, cfg.robot_radius_m + 0.25);
+        // inflated by our radius this makes `keep`
+        tmp = tmp.circle(other.x, other.y, keep - cfg.robot_radius_m);
         let grid = OccupancyGrid::from_map(&tmp, cfg.grid_res_m, cfg.robot_radius_m);
         let p = self.pose.pos();
         let Some(s) = nearest_free(&grid, p, 1.0) else {
@@ -983,6 +1049,17 @@ impl Robot {
         let mut main = vec![p];
         main.extend(prune_line_of_sight(&tmp, &gp.points, cfg.robot_radius_m));
         main.extend_from_slice(&rem[k + 1..]);
+        let len = |p: &[Vec2]| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>();
+        let mut home = self.distance_home_m(cfg);
+        // on the way home, detours on top of detours must not go unnoticed
+        let returning = self.task() == Mode::Returning;
+        let direct = if returning { home.min(len(&rem)) } else { len(&rem) };
+        let extra = len(&main) - direct;
+        home += extra;
+        let left = self.battery.charge_wh - home * cfg.battery.drive_wh_per_m;
+        if extra > max_extra_m || (extra > 2.0 && left < cfg.policy.critical_soc * cfg.battery.capacity_wh) {
+            return false;
+        }
         self.set_path(Vec::new(), main);
         true
     }
@@ -1006,7 +1083,14 @@ impl Robot {
     }
 
     /// Moves along the path; stops at contact with anything in `true_map`.
-    fn advance(&mut self, dist: f64, true_map: &Map2D, others: &[Other], cfg: &MissionConfig) -> f64 {
+    fn advance(
+        &mut self,
+        dist: f64,
+        true_map: &Map2D,
+        others: &[Other],
+        people: &[Person],
+        cfg: &MissionConfig,
+    ) -> f64 {
         self.blocked_by = None;
         let mut left = dist;
         let mut moved = 0.0;
@@ -1022,6 +1106,13 @@ impl Robot {
             let np = pos + (target - pos) * (step / d);
             if !true_map.is_free(np, cfg.robot_radius_m * 0.9) && true_map.clearance(np) < true_map.clearance(pos) {
                 break; // bumper
+            }
+            let touches = |p: &Person| {
+                let d = np.dist(p.pos);
+                d < cfg.robot_radius_m + p.radius_m && d < pos.dist(p.pos)
+            };
+            if people.iter().any(touches) {
+                break; // bumper, too
             }
             let gap = 2.0 * cfg.robot_radius_m + 0.1;
             if let Some(o) = others
@@ -1057,6 +1148,7 @@ impl Robot {
         world: &World,
         true_map: &Map2D,
         others: &[Other],
+        people: &[Person],
         cfg: &MissionConfig,
         board: &mut Blackboard,
         out: &mut Out,
@@ -1125,6 +1217,11 @@ impl Robot {
             Mode::Charging => {
                 self.battery.charge(dt);
                 if self.battery.soc() >= self.leave_soc - 1e-9 {
+                    if self.leave_soc < cfg.policy.resume_soc && !self.can_do_next(t, cfg, board) {
+                        // not enough for this job yet
+                        self.leave_soc = cfg.policy.resume_soc;
+                        return;
+                    }
                     self.leave_soc = cfg.policy.resume_soc;
                     self.emit(
                         out,
@@ -1151,9 +1248,19 @@ impl Robot {
             }
             Mode::Yielding => {
                 self.blocked_t = t;
+                if self.yield_to.is_some_and(|(id, _)| id >= PERSON_ID) {
+                    self.held.last = t; // still the same encounter
+                }
                 // the other one is past the place where they met, or not coming
                 let clear = 2.0 * cfg.robot_radius_m + 0.2;
                 let passed = self.yield_to.is_none_or(|(id, met)| {
+                    if id >= PERSON_ID {
+                        // people are not predictable that far: room enough will do
+                        return people.get(id - PERSON_ID).is_none_or(|p| {
+                            let v = met - p.pos;
+                            p.pos.dist(met) > 1.5 && (v.x * p.facing.x + v.y * p.facing.y) < 0.0
+                        });
+                    }
                     others
                         .iter()
                         .find(|o| o.id == id)
@@ -1273,7 +1380,22 @@ impl Robot {
         }
 
         // 4. drive
-        let moved = self.advance(cfg.speed_mps * dt, true_map, others, cfg);
+        let seen: Vec<Person> = if cfg.people.enabled {
+            let here = self.pose.pos();
+            let sees =
+                |p: &&Person| p.pos.dist(here) <= cfg.people.range_m && world.map.segment_free(here, p.pos, 0.0, 0.1);
+            people.iter().filter(sees).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let (speed, person) = safe_speed(
+            &self.remaining_path(),
+            cfg.robot_radius_m,
+            cfg.speed_mps,
+            &seen,
+            &cfg.people,
+        );
+        let moved = self.advance(speed * dt, true_map, others, people, cfg);
         self.battery.consume(moved, dt);
         self.odometer_m += moved;
         if self.battery.is_empty() {
@@ -1295,7 +1417,15 @@ impl Robot {
             return;
         }
 
-        // 6. progress
+        // 6. people in the way: they are not obstacles, and waiting is not being stuck
+        if speed < 0.25 * cfg.speed_mps {
+            if let Some(p) = person.map(|k| &seen[k]) {
+                self.hold_for(t, p, people, others, cfg, out);
+                return;
+            }
+        }
+
+        // 7. progress
         if let Some(j) = self.blocked_by {
             // another robot in the way: the one with the higher id gives way by
             // detouring around it while the other waits; around a parked robot,
@@ -1306,6 +1436,18 @@ impl Robot {
             if self.monitor.update(t, self.remaining_m()) {
                 self.monitor.reset();
                 self.standoff += 1;
+                let goal = self.goals.get(self.next_goal).copied();
+                let taken = self.mode == Mode::Working
+                    && others.iter().any(|o| {
+                        o.id == j && o.done && goal.is_some_and(|g| g.dist(o.pos) < 2.0 * cfg.robot_radius_m + 0.1)
+                    });
+                if self.standoff >= 5 && taken {
+                    // a robot that is done is parked on this goal for good
+                    self.skip_goal(t, out);
+                    self.standoff = 0;
+                    self.head_to_goal(t, world, cfg, board, out, Vec::new(), false);
+                    return;
+                }
                 if self.standoff == STANDOFF_HELP {
                     self.emit(
                         out,
@@ -1332,7 +1474,11 @@ impl Robot {
                         self.emit(out, t, EventKind::PullingOver { to: j });
                     } else if self.id > j || o.parked || self.standoff >= 3 {
                         let parked: Vec<Vec2> = others.iter().filter(|o| o.parked).map(|o| o.pos).collect();
-                        if self.detour_around(o.pos, &parked, cfg) || self.detour_around(o.pos, &[], cfg) {
+                        // more than the stop distance (2r + 0.1)
+                        let keep = 2.0 * cfg.robot_radius_m + 0.25;
+                        if self.detour_around(o.pos, keep, &parked, f64::INFINITY, cfg)
+                            || self.detour_around(o.pos, keep, &[], f64::INFINITY, cfg)
+                        {
                             self.emit(out, t, EventKind::GivingWay { to: j });
                         }
                     }
@@ -1360,6 +1506,84 @@ impl Robot {
             let (action, attempt) = self.ladder.escalate();
             self.emit(out, t, EventKind::Recovery { action, attempt });
             self.recover(action, t, world, cfg, board, out);
+        }
+    }
+
+    /// Waits for a person, and after a while finds a way around them or makes room.
+    fn hold_for(
+        &mut self,
+        t: f64,
+        person: &Person,
+        people: &[Person],
+        others: &[Other],
+        cfg: &MissionConfig,
+        out: &mut Out,
+    ) {
+        self.monitor.reset();
+        // getting on between people is not being held up
+        let left = self.remaining_m();
+        let gets_on = self.mode != Mode::Yielding && left < self.held.left_m - 1.0;
+        if !self.held.active || gets_on || t - self.held.last > PERSON_OVER_S {
+            self.held = Held {
+                since: t,
+                next_try: t + cfg.people.wait_s,
+                left_m: if self.mode == Mode::Yielding {
+                    f64::INFINITY
+                } else {
+                    left
+                },
+                active: true,
+                ..Held::default()
+            };
+        }
+        self.held.last = t;
+        if t - self.held.since > PERSON_HELP_S && !self.held.called {
+            self.held.called = true;
+            self.emit(
+                out,
+                t,
+                EventKind::NeedsAssistance {
+                    at: self.pose.pos(),
+                    reason: "a person has been in the way for a minute",
+                },
+            );
+        }
+        if t < self.held.next_try || self.mode == Mode::Yielding {
+            return;
+        }
+        self.held.tries += 1;
+        // less and less often: driving to and fro costs energy
+        self.held.next_try = t + cfg.people.wait_s * (self.held.tries as f64).min(5.0);
+        if self.held.tries == 1 {
+            self.emit(out, t, EventKind::PersonInTheWay { action: "waiting" });
+        }
+        let parked: Vec<Vec2> = others.iter().filter(|o| o.parked).map(|o| o.pos).collect();
+        // a way around is worth as much time as the wait so far
+        let extra = 1.0 + cfg.speed_mps * (t - self.held.since);
+        // the other people around, too, if there is a way past all of them
+        let mut standing = parked.clone();
+        let near = |p: &&Person| p.pos != person.pos && p.pos.dist(self.pose.pos()) < cfg.people.range_m;
+        standing.extend(people.iter().filter(near).map(|p| p.pos));
+        let keep = cfg.robot_radius_m + person.radius_m + cfg.people.stop_m + 0.05;
+        if self.is_reversing() {
+            // undocking or backing out: only waiting helps
+        } else if self.detour_around(person.pos, keep, &standing, extra, cfg)
+            || self.detour_around(person.pos, keep, &parked, extra, cfg)
+        {
+            self.emit(
+                out,
+                t,
+                EventKind::PersonInTheWay {
+                    action: "driving around",
+                },
+            );
+        } else if cfg.pull_over {
+            let k = people.iter().position(|p| p.pos == person.pos).unwrap_or(0);
+            let mut all = others.to_vec();
+            all.push(Other::person(k, person));
+            if self.pull_over(t, PERSON_ID + k, &all, cfg) {
+                self.emit(out, t, EventKind::PersonInTheWay { action: "making room" });
+            }
         }
     }
 
@@ -1497,6 +1721,15 @@ pub struct Fleet {
     refused: Vec<(usize, Vec2)>,
     /// distance fields around jobs, valid for this many reports
     fields: (usize, Vec<(Vec2, Vec<f64>)>),
+    /// people walking around
+    pub people: Vec<Person>,
+    /// how often a robot has driven into a person
+    pub contacts: usize,
+    /// least distance between a person and a moving robot so far [m]
+    pub closest_person_m: f64,
+    touching: Vec<(usize, usize)>,
+    /// the true map inflated for people
+    walkable: Option<OccupancyGrid>,
 }
 
 impl Fleet {
@@ -1509,6 +1742,11 @@ impl Fleet {
             reassign: true,
             refused: Vec::new(),
             fields: (0, Vec::new()),
+            people: Vec::new(),
+            contacts: 0,
+            closest_person_m: f64::INFINITY,
+            touching: Vec::new(),
+            walkable: None,
             world,
             cfg,
             robots: Vec::new(),
@@ -1541,6 +1779,74 @@ impl Fleet {
             self.robots.len(),
         );
     }
+    /// Adds somebody who walks through `route` over and over.
+    pub fn add_person(&mut self, route: Vec<Vec2>, speed_mps: f64) {
+        self.people.push(Person::new(route, speed_mps));
+    }
+    /// Adds `n` people with random routes, away from the docks and the robots.
+    pub fn add_people(&mut self, n: usize, seed: u64) {
+        let mut rng = crate::rng::Rng::new(seed);
+        let (lo, hi) = (self.world.map.min, self.world.map.max);
+        for _ in 0..n {
+            let mut route: Vec<Vec2> = Vec::new();
+            for _ in 0..2000 {
+                let p = Vec2::new(rng.range(lo.x, hi.x), rng.range(lo.y, hi.y));
+                let ok = self.true_map.is_free(p, 0.5)
+                    && self.world.chargers.iter().all(|c| c.pos().dist(p) > 2.5)
+                    && self.robots.iter().all(|r| r.pose.pos().dist(p) > 1.5)
+                    && route.last().is_none_or(|q| q.dist(p) > 3.0);
+                if ok {
+                    route.push(p);
+                }
+                if route.len() == 4 {
+                    break;
+                }
+            }
+            let speed = rng.range(0.7, 1.2);
+            if !route.is_empty() {
+                self.add_person(route, speed);
+            }
+        }
+    }
+    /// Lets everybody walk on and watches the distance to the robots.
+    /// `before`: where the robots were a step ago.
+    fn walk(&mut self, before: &[Vec2]) {
+        if self.people.is_empty() {
+            return;
+        }
+        let r = self.cfg.robot_radius_m;
+        let mut touching = Vec::new();
+        for (i, b) in before.iter().enumerate() {
+            let p = self.robots[i].pose.pos();
+            let moved = p.dist(*b);
+            for (k, q) in self.people.iter().enumerate() {
+                let gap = q.pos.dist(p) - r - q.radius_m;
+                if moved > 0.02 {
+                    self.closest_person_m = self.closest_person_m.min(gap.max(0.0));
+                }
+                let was = self.touching.contains(&(i, k));
+                if gap < 0.06 && (was || q.pos.dist(p) < q.pos.dist(*b)) {
+                    touching.push((i, k));
+                }
+            }
+        }
+        for (i, k) in touching.clone() {
+            if !self.touching.contains(&(i, k)) {
+                self.contacts += 1;
+                let at = self.robots[i].pose.pos();
+                self.notify(i, EventKind::TouchedPerson { at });
+            }
+        }
+        self.touching = touching;
+        let radius = self.people[0].radius_m;
+        let grid = self
+            .walkable
+            .get_or_insert_with(|| OccupancyGrid::from_map(&self.true_map, 0.1, radius + 0.05));
+        let robots: Vec<(Vec2, f64)> = self.robots.iter().map(|x| (x.pose.pos(), r)).collect();
+        for p in &mut self.people {
+            p.step(self.cfg.dt_s, &self.true_map, grid, &robots);
+        }
+    }
     /// Adds a notification sink (operator console, pager, webhook bridge, ...).
     pub fn add_sink(&mut self, n: Box<dyn Notifier>) {
         self.sinks.push(n);
@@ -1549,6 +1855,7 @@ impl Fleet {
     pub fn add_hidden(&mut self, h: HiddenObstacle) {
         self.world.hidden.push(h);
         self.true_map = self.world.true_map();
+        self.walkable = None;
         for r in &mut self.robots {
             r.discovered.push(false);
         }
@@ -1561,6 +1868,7 @@ impl Fleet {
         };
         self.world.hidden.remove(k);
         self.true_map = self.world.true_map();
+        self.walkable = None;
         for r in &mut self.robots {
             r.discovered.remove(k);
             // `board_seen` indexes the reports: shift it by those dropped below
@@ -1621,6 +1929,7 @@ impl Fleet {
         self.share_jobs();
         self.t_s += self.cfg.dt_s;
         let first = self.log.len();
+        let before: Vec<Vec2> = self.robots.iter().map(|r| r.pose.pos()).collect();
         for i in 0..self.robots.len() {
             let mut out = Vec::new();
             let others: Vec<Other> = self.robots.iter().filter(|r| r.id != i).map(Other::new).collect();
@@ -1629,6 +1938,7 @@ impl Fleet {
                 &self.world,
                 &self.true_map,
                 &others,
+                &self.people,
                 &self.cfg,
                 &mut self.board,
                 &mut out,
@@ -1640,6 +1950,7 @@ impl Fleet {
                 self.log.push(e);
             }
         }
+        self.walk(&before);
         if self.cfg.auto_assign {
             self.take_over_jobs(first);
             self.share_jobs();
@@ -2165,6 +2476,80 @@ mod tests {
     }
     fn jobs_done(f: &Fleet) -> usize {
         f.robots.iter().map(|r| r.reached()).sum()
+    }
+
+    #[test]
+    fn robots_do_not_touch_people() {
+        let run = |minds: bool, seed: u64| {
+            let mut f = crate::scenes::ops_demo();
+            f.cfg.people.enabled = minds;
+            f.add_people(6, seed);
+            assert!(f.run(1500.0), "seed {seed}");
+            assert_eq!(jobs_done(&f), 8, "seed {seed}");
+            assert_eq!(f.events("touched_person").len(), f.contacts);
+            (f.contacts, f.closest_person_m)
+        };
+        let mut careless = 0;
+        for seed in 0..4 {
+            let (contacts, closest) = run(true, seed);
+            assert!(contacts == 0 && closest > 0.2, "seed {seed}: {contacts} {closest}");
+            careless += run(false, seed).0;
+        }
+        assert!(careless > 0);
+    }
+
+    #[test]
+    fn somebody_standing_in_the_way() {
+        // in the middle of a wide room: around them; in the only door: wait and call
+        let go = |map: Map2D, stands: Vec2| {
+            let w = World {
+                map,
+                hidden: Vec::new(),
+                chargers: vec![Pose2::new(0.5, 2.0, PI)],
+                waiting: Vec::new(),
+            };
+            let mut f = Fleet::new(w, cfg());
+            f.add_robot(Pose2::new(2.0, 3.0, 0.0), vec![Vec2::new(10.0, 3.0)], 1.0);
+            f.add_person(vec![stands], 1.0);
+            f.run(150.0);
+            assert_eq!(f.contacts, 0);
+            f
+        };
+        let room = Map2D::new(Vec2::new(0.0, 0.0), Vec2::new(12.0, 6.0));
+        let f = go(room.clone(), Vec2::new(6.0, 3.0));
+        assert!(f.all_finished() && f.t_s < 60.0 && jobs_done(&f) == 1);
+        let door = room.rect(5.8, 0.0, 6.2, 2.4).rect(5.8, 3.6, 6.2, 6.0);
+        let f = go(door, Vec2::new(6.0, 3.0));
+        assert_eq!((jobs_done(&f), f.events("needs_assistance").len()), (0, 1));
+    }
+
+    #[test]
+    fn a_job_under_a_parked_robot_is_given_up() {
+        let mut f = Fleet::new(world(), cfg());
+        f.add_robot(Pose2::new(2.0, 5.0, 0.0), vec![Vec2::new(3.0, 5.0)], 1.0);
+        f.add_robot(
+            Pose2::new(12.0, 5.0, 0.0),
+            vec![Vec2::new(12.0, 6.0), Vec2::new(0.8, 5.0), Vec2::new(5.0, 9.0)],
+            1.0,
+        );
+        assert!(f.run(900.0));
+        assert_eq!((f.robots[1].reached(), f.robots[1].skipped()), (2, 1));
+    }
+
+    #[test]
+    fn charges_enough_for_a_far_job() {
+        // half a battery is not enough: it must not set out and turn back
+        let mut c = cfg();
+        c.auto_assign = true;
+        c.battery.capacity_wh = 60.0;
+        c.battery.drive_wh_per_m = 1.0;
+        let mut f = Fleet::new(world(), c);
+        f.add_robot(Pose2::new(2.0, 5.0, 0.0), Vec::new(), 0.3);
+        f.run(5.0);
+        f.add_job(Vec2::new(14.0, 8.0));
+        assert!(f.run(900.0));
+        assert_eq!(jobs_done(&f), 1);
+        assert_eq!(f.events("charged").len(), 1);
     }
 
     #[test]

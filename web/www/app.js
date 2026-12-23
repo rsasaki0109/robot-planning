@@ -272,6 +272,14 @@ const ENVS = {
         { ...P(2.5, 6), soc: 0.25, goals: [] },
         { ...P(2.5, 9.5), soc: 1, goals: [] },
       ] }) },
+    people: { label: 'People walking around', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120, n: 3, people: 5,
+      obs: [R(5, 2.4, 6, 9.6), R(9.5, 2.4, 10.5, 9.6), R(14, 2.4, 15, 9.6)],
+      chargers: [P(0.45, 2.5, PI), P(0.45, 6, PI), P(0.45, 9.5, PI)],
+      robots: [
+        { ...P(2.5, 2.5), soc: 0.8, goals: [P(18, 1.2), P(12.2, 4), P(7.7, 8)] },
+        { ...P(2.5, 6), soc: 0.7, goals: [P(12.2, 8), P(18, 6), P(3.5, 1.2)] },
+        { ...P(2.5, 9.5), soc: 1, goals: [P(18, 10.8), P(7.7, 4), P(12.2, 10.8)] },
+      ] }) },
     corridor: { label: 'One-lane corridor', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 10 }, cap: 120, n: 3,
       obs: [R(7, 0, 13, 4.4), R(7, 5.6, 13, 10)],
       chargers: [P(0.45, 1.5, PI), P(0.45, 8.5, PI), P(19.55, 5, 0)],
@@ -914,6 +922,7 @@ const opsT = {
     ['No charger queue', 'A robot that finds every charger taken does not wait its turn: it stops and asks for help. Robots that are done stay on the charger.', 'no queue'],
     ['No backing up', 'Robots only try to drive around each other. Where there is no room for that they stand nose to nose until an operator comes.', 'no backing up'],
     ['Shared jobs', 'Everything on, and the jobs of all robots form one pool: whoever gets them done soonest takes them, counting battery and charging time. Assigned again whenever something changes; the jobs of a stranded robot go to the others.', 'shared jobs'],
+    ['Ignore people', 'Drives at full speed whoever is near; only the bumper stops it. The other policies slow down near people, let them cross, and drive around them or make room when they stay in the way.', 'ignore people'],
   ],
   defaults: [0, 3],
   paused: false, sims: [],
@@ -923,6 +932,7 @@ const opsT = {
     if (sc !== this.envSc) {
       this.envSc = sc; c.value = sc.cap; c.dispatchEvent(new Event('input'));
       const n = $('opsN'); n.value = sc.n || 2; n.dispatchEvent(new Event('input'));
+      const p = $('opsPeople'); p.value = sc.people || 0; p.dispatchEvent(new Event('input'));
     }
     fit(); this.restart();
   },
@@ -940,6 +950,7 @@ const opsT = {
       setInput(rec); W.ops_add(m, +$('opsCap').value, 1.5);
       return { m, trails: robots.map(() => []), events: [], done: 0 };
     });
+    W.ops_people(+$('opsPeople').value, 1);
     this.logKey = null; this.lastTable = 0;
     this.read();
   },
@@ -947,7 +958,7 @@ const opsT = {
     this.sims.forEach((s, i) => {
       s.done = W.ops_get(i);
       const b = buf(0), paths = buf(1), goals = buf(2), st = buf(3);
-      s.known = buf(4); s.waiting = buf(5); s.t = st[0]; s.robots = [];
+      s.known = buf(4); s.waiting = buf(5); s.t = st[0]; s.touched = st[2]; s.closest = st[3]; s.people = st.slice(4); s.robots = [];
       for (let k = 0, o = 0; k * 13 < b.length; k++) {
         const [x, y, th, mode, soc, charger, reached, skipped, n, driven, home, len, rev] = b.subarray(13 * k, 13 * k + 13);
         s.robots.push({ x, y, th, mode, soc, charger, reached, skipped, n, driven, home, rev, path: paths.subarray(o, o + 2 * len), goals: [] });
@@ -1004,6 +1015,11 @@ const opsT = {
         ctx.fillText(g.out === 2 ? '×' : j + 1, X(g.x), Y(g.y) + 0.5);
       });
     });
+    for (let k = 0; k < s.people.length; k += 4) {
+      const [x, y, fx, fy] = s.people.slice(k, k + 4);
+      disc(x, y, Math.max(0.25, 4 / view.s), C.people, '#7c2d12', 1);
+      ctx.beginPath(); ctx.moveTo(X(x), Y(y)); ctx.lineTo(X(x + 0.45 * fx), Y(y + 0.45 * fy)); ctx.strokeStyle = '#7c2d12'; ctx.lineWidth = 1.5; ctx.stroke();
+    }
     s.robots.forEach((r, k) => {
       const c = OPS_COL[k];
       robotDisc(r.x, r.y, r.th, 0.35, r.mode === 5 ? '#6b7280' : c);
@@ -1030,17 +1046,19 @@ const opsT = {
     const sum = (s, f) => s.robots.reduce((a, r) => a + f(r), 0);
     const ss = this.sims, jobs = ss.map(s => sum(s, r => r.reached)), calls = ss.map(s => s.events.filter(e => e.severity === 'critical').length);
     const bj = best(jobs, false), bc = best(calls), bt = best(ss.map(s => s.done ? s.t : null));
+    const walk = ss.some(s => s.people.length);
     const out = ss.map((s, i) => {
       const lost = sum(s, r => r.mode === 5);
       return { m: s.m, cells: [short(s.m), `${jobs[i] === bj ? `<b>${jobs[i]}</b>` : jobs[i]}/${sum(s, r => r.n)}`,
         lost ? `<span class="bad">${lost}</span>` : '0', calls[i] === bc ? `<b>${calls[i]}</b>` : calls[i],
+        ...(walk ? [s.touched ? `<span class="bad">${s.touched}</span>` : '0'] : []),
         s.done ? fmt(s.t, 0, ' s', bt) : `${s.t.toFixed(0)} s…`] };
     });
     const f = ss.find(s => s.m === focus()) || ss[0];
     out.extra = '<table class="res" style="margin-top:8px"><tr><th></th><th>robot</th><th>state</th><th>battery</th><th>to charger</th></tr>' + f.robots.map((r, k) =>
       `<tr><td><span class="dot" style="background:${OPS_COL[k]}"></span></td><td>${k}</td><td>${r.mode === 5 ? '<span class="bad">stranded</span>' : OPS_MODE[r.mode]}</td><td>${(r.soc * 100).toFixed(0)} %</td><td>${r.mode === 2 || (r.mode === 4 && r.charger >= 0) ? 'docked' : isFinite(r.home) ? r.home.toFixed(1) + ' m' : '<span class="bad">no way</span>'}</td></tr>`).join('') + '</table>';
-    out.note = 'Lost = stranded robots. Calls = times an operator was called. Below: robots of the focused policy.';
-    table(['policy', 'jobs', 'lost', 'calls', 'time'], out);
+    out.note = 'Lost = stranded robots. Calls = times an operator was called.' + (walk ? ` Touched = times a robot drove into a person; closest while driving: ${ss.map(s => `${short(s.m)} ${isFinite(s.closest) ? s.closest.toFixed(2) + ' m' : '—'}`).join(', ')}.` : '') + ' Below: robots of the focused policy.';
+    table(['policy', 'jobs', 'lost', 'calls', ...(walk ? ['touched'] : []), 'time'], out);
     const key = `${f.m}:${f.events.length}`;
     if (key !== this.logKey) {
       this.logKey = key;
@@ -1072,8 +1090,8 @@ const opsT = {
     this.read();
   },
   onSelect() { fit(); this.restart(); },
-  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One shared charger</b> without the queue, <b>One-lane corridor</b> without backing up, <b>All jobs on one robot</b> with shared jobs.`,
-  legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger; dashed circle: place to wait for it']],
+  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One shared charger</b> without the queue, <b>One-lane corridor</b> without backing up, <b>All jobs on one robot</b> with shared jobs, <b>People walking around</b> with a fleet that ignores them.`,
+  legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger; dashed circle: place to wait for it'], [C.people, 'people; the line shows where they are heading']],
 };
 
 // ------------------------------------------------------------------ CLEAN task (coverage, patrol)
@@ -1764,8 +1782,8 @@ $('crowdScen').onchange = () => multiT.restart();
 $('crowdN').addEventListener('change', () => multiT.restart());
 $('crowdPause').onclick = e => { multiT.paused = !multiT.paused; e.target.textContent = multiT.paused ? 'Resume' : 'Pause'; };
 
-bindRange('opsN'); bindRange('opsCap'); bindRange('opsSpeed', v => v + '×');
-for (const id of ['opsN', 'opsCap']) $(id).addEventListener('change', () => opsT.restart());
+bindRange('opsN'); bindRange('opsPeople'); bindRange('opsCap'); bindRange('opsSpeed', v => v + '×');
+for (const id of ['opsN', 'opsPeople', 'opsCap']) $(id).addEventListener('change', () => opsT.restart());
 $('opsStart').onclick = () => opsT.restart();
 $('opsPause').onclick = e => { opsT.paused = !opsT.paused; e.target.textContent = opsT.paused ? 'Resume' : 'Pause'; };
 
