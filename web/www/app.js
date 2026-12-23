@@ -264,6 +264,14 @@ const ENVS = {
         { ...P(3, 5), soc: 0.5, goals: [P(13.5, 6), P(5, 1.2), P(9.5, 10.8)] },
         { ...P(3, 8), soc: 0.7, goals: [P(18, 8), P(13.5, 1.2), P(5, 8)] },
       ] }) },
+    rush: { label: 'All jobs on one robot', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 12 }, cap: 120, n: 3,
+      obs: [R(5, 2.4, 6, 9.6), R(9.5, 2.4, 10.5, 9.6), R(14, 2.4, 15, 9.6)],
+      chargers: [P(0.45, 2.5, PI), P(0.45, 6, PI), P(0.45, 9.5, PI)],
+      robots: [
+        { ...P(2.5, 2.5), soc: 0.8, goals: [P(18, 10.8), P(7.7, 6), P(18, 1.2), P(12.2, 8), P(3.5, 10.8), P(12.2, 4), P(18, 6), P(7.7, 1.2), P(12.2, 10.8)] },
+        { ...P(2.5, 6), soc: 0.25, goals: [] },
+        { ...P(2.5, 9.5), soc: 1, goals: [] },
+      ] }) },
     corridor: { label: 'One-lane corridor', build: () => ({ world: { x0: 0, y0: 0, x1: 20, y1: 10 }, cap: 120, n: 3,
       obs: [R(7, 0, 13, 4.4), R(7, 5.6, 13, 10)],
       chargers: [P(0.45, 1.5, PI), P(0.45, 8.5, PI), P(19.55, 5, 0)],
@@ -905,6 +913,7 @@ const opsT = {
     ['Charge at a fixed 20 %', 'Heads home when the battery shows 20 %, wherever it is. Fine near the charger, but far away 20 % may not be enough to get back.', 'fixed 20 %'],
     ['No charger queue', 'A robot that finds every charger taken does not wait its turn: it stops and asks for help. Robots that are done stay on the charger.', 'no queue'],
     ['No backing up', 'Robots only try to drive around each other. Where there is no room for that they stand nose to nose until an operator comes.', 'no backing up'],
+    ['Shared jobs', 'Everything on, and the jobs of all robots form one pool: whoever gets them done soonest takes them, counting battery and charging time. Assigned again whenever something changes; the jobs of a stranded robot go to the others.', 'shared jobs'],
   ],
   defaults: [0, 3],
   paused: false, sims: [],
@@ -1048,7 +1057,7 @@ const opsT = {
     const near = f.robots.map((r, k) => [r.mode === 5 ? Infinity : hypot(r.x - p.x, r.y - p.y), k]).sort((a, b) => a[0] - b[0])[0];
     if (!isFinite(near[0])) { toast('all robots are stranded: restart'); return; }
     W.ops_add_goal(near[1], p.x, p.y);
-    toast(`job sent to robot ${near[1]}`);
+    toast(f.m === 6 ? 'job added to the pool' : `job sent to robot ${near[1]}`);
   },
   newObs(o) { const v = +$('opsKind').value; if (v) o.hid = v; },
   onEdit() {
@@ -1063,7 +1072,7 @@ const opsT = {
     this.read();
   },
   onSelect() { fit(); this.restart(); },
-  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One shared charger</b> without the queue, <b>One-lane corridor</b> without backing up.`,
+  help: `Two or three robots work through their numbered jobs without an operator, once per ticked policy.<br><b>Draw</b> a box or disc in front of a moving robot, or <b>erase</b> one: the mission goes on and the robots have to find out. <b>Click</b> the map to send the nearest robot another job; <b>drag</b> a job to move it (restarts).<br>Try <b>Long haul</b> with the fixed 20 % policy, and <b>One shared charger</b> without the queue, <b>One-lane corridor</b> without backing up, <b>All jobs on one robot</b> with shared jobs.`,
   legend: [['#a16207', 'not on the floor plan, lidar sees it (outline: nobody has found it yet)'], ['#0891b2', 'glass: found only by bumping into it'], [C.rev, 'reversing (dead end, undocking)'], ['#16a34a', 'charger; dashed circle: place to wait for it']],
 };
 

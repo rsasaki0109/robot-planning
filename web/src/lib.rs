@@ -1294,7 +1294,7 @@ pub extern "C" fn ops_clear() {
 /// recovery (a stuck robot asks for help at once), 3 return to charge at a fixed
 /// 20 % instead of from the energy needed to get home, 4 no charger queue (a robot
 /// that finds every charger taken asks for help), 5 robots do not back out of each
-/// other's way.
+/// other's way, 6 everything on and all jobs shared by the fleet.
 ///
 /// Input buffer: `n_hidden, [kind a b c d visible].., n_chargers, [x y th]..,
 /// n_robots, [x y th soc n_goals [x y]..]..`. Returns 999 when it is too short.
@@ -1338,6 +1338,7 @@ fn ops_build(map: &Map2D, input: &[f64], policy: u32, capacity_wh: f64, sensor_m
         share_reports: policy != 1,
         charger_queue: policy != 4,
         pull_over: policy != 5,
+        auto_assign: policy == 6,
         ..Default::default()
     };
     if policy == 2 {
@@ -1562,7 +1563,7 @@ mod tests {
     fn unattended_fleets() {
         ops_clear();
         write(&ops_input());
-        for policy in 0..6 {
+        for policy in 0..7 {
             assert_eq!(ops_add(policy, 120.0, 1.5), policy);
         }
         ops_step(20);

@@ -20,6 +20,7 @@ pub mod arm;
 pub mod arm3d;
 pub mod battery;
 pub mod coverage;
+pub mod dispatch;
 pub mod docking;
 pub mod dubins;
 pub mod dwa;
